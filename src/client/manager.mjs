@@ -1,8 +1,34 @@
-import { matches, dragProps, reorder } from './interactions.mjs';
+import { matches, dragProps, reorder, termsOfScope } from './interactions.mjs';
+
+const PERMISSION_LABEL = {
+  deny: 'permissionDeny',
+  ask: 'permissionAsk',
+  allow: 'permissionAllow',
+};
+const SCOPE_LABEL = { session: 'scopeSession', project: 'scopeProject', global: 'scopeGlobal' };
 
 export function createManager({ React, useTerms, ui, TermEditor }) {
   const { createElement: h, useEffect, useId, useState } = React;
   const { button, iconButton, Modal, Status, errorText } = ui;
+
+  function PermissionSwitch({ data, store, busy, t }) {
+    return h(
+      'div',
+      { className: 'st-perm-row', role: 'group', 'aria-label': t('permissionBadge') },
+      h('span', { className: 'st-perm-caption' }, t('permissionBadge')),
+      ['deny', 'ask', 'allow'].map((level) =>
+        button(
+          t(PERMISSION_LABEL[level]),
+          () => void store.mutate('setPermission', { permission: level }),
+          {
+            className: `st-btn st-perm-choice${data?.permission === level ? ' st-perm-active' : ''}`,
+            disabled: busy || !data,
+            'aria-pressed': data?.permission === level,
+          },
+        ),
+      ),
+    );
+  }
 
   return function Manager({ sessionId, onClose, t }) {
     const [state, store] = useTerms(sessionId);
@@ -10,21 +36,21 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
     useEffect(() => {
       void store.load();
     }, [store]);
+    const data = state.data;
     const [query, setQuery] = useState('');
+    const [tab, setTab] = useState('session');
     const [editor, setEditor] = useState(null);
     const [selecting, setSelecting] = useState(false);
     const [selected, setSelected] = useState(() => new Set());
-    const [pendingDelete, setPendingDelete] = useState(null);
+    const [pending, setPending] = useState(null);
     const searchId = useId();
-    const terms = state.data?.terms ?? [];
     const busy = state.busy || state.loading;
-    const nestedOpen = editor !== null || pendingDelete !== null;
+    const nestedOpen = editor !== null || pending !== null;
+    const hasProject = Boolean(data?.project);
+    const activeTab = tab === 'project' && !hasProject ? 'all' : tab;
+    const scoped = activeTab !== 'all';
+    const terms = scoped ? termsOfScope(data, activeTab) : (data?.all ?? []);
     const visible = terms.filter((term) => matches(term, query));
-    const selectedIds = terms.filter((term) => selected.has(term.id)).map((term) => term.id);
-    const confirmedIds = pendingDelete === null ? null : new Set(pendingDelete);
-    const remainingIds = confirmedIds
-      ? terms.filter((term) => confirmedIds.has(term.id)).map((term) => term.id)
-      : [];
     const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
 
     function parentAvailable() {
@@ -46,16 +72,22 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       });
     }
 
+    function visibleIds() {
+      if (!scoped || !store.getSnapshot().data) return [];
+      return termsOfScope(store.getSnapshot().data, activeTab)
+        .filter((term) => matches(term, query))
+        .map((term) => term.id);
+    }
+
     function toggleAll() {
       if (!parentAvailable() || !selecting) return;
-      const currentVisible = store.getSnapshot().data.terms.filter((term) => matches(term, query));
+      const ids = visibleIds();
       setSelected((previous) => {
         const next = new Set(previous);
-        const remove =
-          currentVisible.length > 0 && currentVisible.every((term) => next.has(term.id));
-        for (const term of currentVisible) {
-          if (remove) next.delete(term.id);
-          else next.add(term.id);
+        const remove = ids.length > 0 && ids.every((id) => next.has(id));
+        for (const id of ids) {
+          if (remove) next.delete(id);
+          else next.add(id);
         }
         return next;
       });
@@ -63,46 +95,75 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
 
     function openEditor(term) {
       if (!parentAvailable() || (selecting && term)) return;
-      const current = term && store.getSnapshot().data.terms.find((item) => item.id === term.id);
+      const scope = term?.scope ?? (scoped ? activeTab : 'session');
+      const current = term
+        ? termsOfScope(store.getSnapshot().data, term.scope).find((item) => item.id === term.id)
+        : undefined;
       if (term && !current) return;
-      setEditor(current ? { term: current } : {});
+      setEditor(current ? { term: { ...current, scope: term.scope } } : { defaultScope: scope });
     }
 
-    function removeTerm(id) {
+    function removeTerm(term) {
       if (!parentAvailable() || selecting) return;
-      if (store.getSnapshot().data.terms.some((term) => term.id === id)) {
-        void store.mutate('delete', { id });
-      }
+      if (termsOfScope(store.getSnapshot().data, term.scope).some((item) => item.id === term.id))
+        void store.mutate('delete', { scope: term.scope, id: term.id });
     }
 
     function beginDelete() {
       if (!parentAvailable() || !selecting) return;
-      const ids = store
-        .getSnapshot()
-        .data.terms.filter((term) => selected.has(term.id))
+      const ids = termsOfScope(store.getSnapshot().data, activeTab)
+        .filter((term) => selected.has(term.id))
         .map((term) => term.id);
-      if (ids.length) setPendingDelete(ids);
+      if (ids.length) setPending({ kind: 'delete', scope: activeTab, ids });
     }
 
-    function dismissDelete() {
-      if (!store.getSnapshot().busy) setPendingDelete(null);
+    function beginClear() {
+      if (!parentAvailable() || !scoped) return;
+      if (termsOfScope(store.getSnapshot().data, activeTab).length)
+        setPending({ kind: 'clear', scope: activeTab });
     }
 
-    async function deleteSelected() {
+    function dismiss() {
+      if (!store.getSnapshot().busy) setPending(null);
+    }
+
+    async function confirmPending() {
       const snapshot = store.getSnapshot();
-      if (!snapshot.data || snapshot.busy || snapshot.loading || pendingDelete === null) return;
-      const chosen = new Set(pendingDelete);
-      const ids = snapshot.data.terms.filter((term) => chosen.has(term.id)).map((term) => term.id);
+      if (!snapshot.data || snapshot.busy || snapshot.loading || pending === null) return;
+      if (pending.kind === 'clear') {
+        if (await store.mutate('clear', { scope: pending.scope })) {
+          setSelected(new Set());
+          setPending(null);
+        }
+        return;
+      }
+      const chosen = new Set(pending.ids);
+      const ids = termsOfScope(snapshot.data, pending.scope)
+        .filter((term) => chosen.has(term.id))
+        .map((term) => term.id);
       if (!ids.length) return;
-      if (await store.mutate('deleteMany', { ids })) {
-        setSelected((previous) => new Set([...previous].filter((id) => !chosen.has(id))));
-        setPendingDelete(null);
+      if (await store.mutate('deleteMany', { scope: pending.scope, ids })) {
+        setSelected(new Set());
+        setPending(null);
       }
     }
 
+    const remaining =
+      pending?.kind === 'delete'
+        ? termsOfScope(data, pending.scope)
+            .filter((term) => new Set(pending.ids).has(term.id))
+            .map((term) => term.id).length
+        : 0;
+
     function renderRow(term) {
-      const drag = dragProps(term, store, busy || selecting || nestedOpen);
+      const drag = dragProps(term, term.scope, store, busy || selecting || nestedOpen || !scoped);
       const checked = selected.has(term.id);
+      const shadowedLabel =
+        term.shadowedBy === 'session'
+          ? t('shadowedBySession')
+          : term.shadowedBy === 'project'
+            ? t('shadowedByProject')
+            : null;
       const handle = selecting
         ? h(
             'label',
@@ -115,24 +176,6 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
               'aria-label': `${t(checked ? 'deselectTerm' : 'selectTerm')} ${term.name}`,
               onChange: () => toggleSelected(term.id),
             }),
-            h(
-              'svg',
-              {
-                width: 12,
-                height: 12,
-                viewBox: '0 0 16 16',
-                'aria-hidden': true,
-                focusable: 'false',
-              },
-              h('path', {
-                d: 'm3 8 3 3 7-7',
-                fill: 'none',
-                stroke: 'currentColor',
-                strokeWidth: 2,
-                strokeLinecap: 'round',
-                strokeLinejoin: 'round',
-              }),
-            ),
           )
         : h(
             'button',
@@ -141,21 +184,21 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
               className: 'st-btn st-drag-handle',
               draggable: drag.draggable,
               onDragStart: (event) => {
-                if (parentAvailable() && !selecting) drag.onDragStart(event);
+                if (parentAvailable() && !selecting && scoped) drag.onDragStart(event);
                 else event.preventDefault();
               },
-              disabled: busy || nestedOpen,
+              disabled: busy || nestedOpen || !scoped,
               title: t('drag'),
               'aria-label': `${t('drag')} ${term.name}`,
               onKeyDown: (event) => {
                 if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
                 event.preventDefault();
-                if (!parentAvailable() || selecting) return;
-                const currentTerms = store.getSnapshot().data.terms;
-                const index = currentTerms.findIndex((item) => item.id === term.id);
+                if (!parentAvailable() || selecting || !scoped) return;
+                const current = termsOfScope(store.getSnapshot().data, activeTab);
+                const index = current.findIndex((item) => item.id === term.id);
                 if (index < 0) return;
-                const target = currentTerms[index + (event.key === 'ArrowUp' ? -1 : 1)];
-                if (target) reorder(store, term.id, target.id);
+                const target = current[index + (event.key === 'ArrowUp' ? -1 : 1)];
+                if (target) reorder(store, activeTab, term.id, target.id);
               },
             },
             h(
@@ -173,14 +216,15 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       return h(
         'li',
         {
-          key: term.id,
+          key: `${term.scope}:${term.id}`,
           className: 'st-row',
           'data-selected': selecting && checked,
+          'data-shadowed': Boolean(term.shadowedBy),
           onDragOver: (event) => {
-            if (parentAvailable() && !selecting) drag.onDragOver(event);
+            if (parentAvailable() && !selecting && scoped) drag.onDragOver(event);
           },
           onDrop: (event) => {
-            if (parentAvailable() && !selecting) drag.onDrop(event);
+            if (parentAvailable() && !selecting && scoped) drag.onDrop(event);
           },
         },
         handle,
@@ -191,6 +235,10 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
             'div',
             { className: 'st-row-name', style: { color: term.color ?? undefined } },
             term.name,
+            h('span', { className: 'st-row-scope' }, t(SCOPE_LABEL[term.scope])),
+            shadowedLabel
+              ? h('span', { className: 'st-shadowed', title: shadowedLabel }, t('shadowed'))
+              : null,
           ),
           h('div', { className: 'st-row-note' }, term.note || t('noNote')),
         ),
@@ -203,7 +251,7 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
                 disabled: busy || nestedOpen,
                 'aria-label': `${t('edit')} ${term.name}`,
               }),
-              iconButton('remove', t('remove'), () => removeTerm(term.id), {
+              iconButton('remove', t('remove'), () => removeTerm(term), {
                 disabled: busy || nestedOpen,
                 className: 'st-btn st-danger',
                 'aria-label': `${t('remove')} ${term.name}`,
@@ -212,12 +260,44 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       );
     }
 
+    const impact = pending && pending.scope !== 'session' ? t(`impact.${pending.scope}`) : '';
+
     return h(
       React.Fragment,
       null,
       h(
         Modal,
         { title: t('manageTitle'), wide: true, inert: nestedOpen, onClose: close, t },
+        h(PermissionSwitch, { data, store, busy, t }),
+        h(
+          'div',
+          { className: 'st-tabs', role: 'tablist' },
+          [
+            ['all', 'tabAll'],
+            ['session', 'tabSession'],
+            ['project', 'tabProject'],
+            ['global', 'tabGlobal'],
+          ].map(([value, label]) =>
+            h(
+              'button',
+              {
+                key: value,
+                type: 'button',
+                role: 'tab',
+                className: `st-tab${activeTab === value ? ' st-tab-active' : ''}`,
+                'aria-selected': activeTab === value,
+                disabled: value === 'project' && !hasProject,
+                onClick: () => {
+                  if (nestedOpen) return;
+                  setTab(value);
+                  setSelected(new Set());
+                  setSelecting(false);
+                },
+              },
+              t(label),
+            ),
+          ),
+        ),
         h(
           'div',
           { className: 'st-tools' },
@@ -234,22 +314,30 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
             },
           }),
           iconButton('add', t('add'), () => openEditor(), {
-            disabled: busy || !state.data || nestedOpen,
+            disabled: busy || !data || nestedOpen,
           }),
-          iconButton(
-            'multiSelect',
-            t(selecting ? 'exitMultiSelect' : 'multiSelect'),
-            () => {
-              if (!parentAvailable()) return;
-              setSelecting((value) => !value);
-              setSelected(new Set());
-            },
-            { disabled: busy || !state.data || nestedOpen, 'aria-pressed': selecting },
-          ),
+          scoped
+            ? iconButton(
+                'multiSelect',
+                t(selecting ? 'exitMultiSelect' : 'multiSelect'),
+                () => {
+                  if (!parentAvailable()) return;
+                  setSelecting((value) => !value);
+                  setSelected(new Set());
+                },
+                { disabled: busy || !data || nestedOpen, 'aria-pressed': selecting },
+              )
+            : null,
+          scoped
+            ? button(t('clear'), beginClear, {
+                className: 'st-btn st-danger',
+                disabled: busy || nestedOpen || !terms.length,
+              })
+            : null,
         ),
         h(Status, { state, store, t }),
         state.loading ? h('p', { role: 'status' }, t('loading')) : null,
-        !state.data && !state.loading
+        !data && !state.loading
           ? button(t('retry'), () => {
               const snapshot = store.getSnapshot();
               if (!snapshot.busy && !snapshot.loading && !nestedOpen) void store.load();
@@ -260,9 +348,9 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
           { className: 'st-list', 'aria-label': t('terms'), 'aria-busy': busy },
           visible.map(renderRow),
         ),
-        state.data && !state.loading && !terms.length
-          ? h('p', { className: 'st-manager-empty' }, t('managerEmpty'))
-          : state.data && !state.loading && !visible.length
+        data && !state.loading && !terms.length
+          ? h('p', { className: 'st-manager-empty' }, scoped ? t('layerEmpty') : t('managerEmpty'))
+          : data && !state.loading && !visible.length
             ? h('p', { className: 'st-manager-empty' }, t('noResults'))
             : null,
         selecting
@@ -274,40 +362,51 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
                 { className: 'st-selection-count', role: 'status', 'aria-live': 'polite' },
                 t('selected'),
                 ' ',
-                String(selectedIds.length),
+                String([...selected].length),
               ),
               button(t(allVisibleSelected ? 'deselectAll' : 'selectAll'), toggleAll, {
                 disabled: busy || !visible.length || nestedOpen,
               }),
               iconButton('remove', t('deleteSelected'), beginDelete, {
-                disabled: busy || !selectedIds.length || nestedOpen,
+                disabled: busy || ![...selected].length || nestedOpen,
                 className: 'st-btn st-danger',
               }),
             )
           : null,
       ),
       editor ? h(TermEditor, { ...editor, sessionId, onClose: () => setEditor(null), t }) : null,
-      pendingDelete !== null
+      pending !== null
         ? h(
             Modal,
-            { title: t('deleteSelectedTitle'), onClose: dismissDelete, t },
-            h(
-              'p',
-              { role: 'status', 'aria-live': 'polite' },
-              t('selected'),
-              ' ',
-              String(remainingIds.length),
-            ),
-            h('p', null, t(remainingIds.length ? 'deleteSelectedDetail' : 'noRemainingSelection')),
+            {
+              title: t(pending.kind === 'clear' ? 'clearScopeTitle' : 'deleteSelectedTitle'),
+              onClose: dismiss,
+              t,
+            },
+            pending.kind === 'clear'
+              ? h('p', null, t('clearScopeDetail'))
+              : h(
+                  React.Fragment,
+                  null,
+                  h(
+                    'p',
+                    { role: 'status', 'aria-live': 'polite' },
+                    t('selected'),
+                    ' ',
+                    String(remaining),
+                  ),
+                  h('p', null, t(remaining ? 'deleteSelectedDetail' : 'noRemainingSelection')),
+                ),
+            impact ? h('p', { className: 'st-approval-impact' }, impact) : null,
             state.error
               ? h('p', { className: 'st-error', role: 'alert' }, errorText(state.error, t))
               : null,
             h(
               'div',
               { className: 'st-actions' },
-              button(t('cancel'), dismissDelete, { disabled: state.busy, autoFocus: true }),
-              button(t('confirmDelete'), deleteSelected, {
-                disabled: busy || !remainingIds.length,
+              button(t('cancel'), dismiss, { disabled: state.busy, autoFocus: true }),
+              button(t('confirmDelete'), confirmPending, {
+                disabled: busy || (pending.kind === 'delete' && !remaining),
                 className: 'st-btn st-danger',
               }),
             ),

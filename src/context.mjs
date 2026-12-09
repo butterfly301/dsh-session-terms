@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { matchTerms, renderContext, SOURCE_KIND, LOOKUP_TOOL } from './terms.mjs';
+import { matchTerms, renderContext, SOURCE_KIND, CONTEXT_TOOLS } from './terms.mjs';
 
 // Version-bound admission integration, verified against DSH 0.2.2-rc.3.
 // There is no public final-admission event. agent.inject() queues a later step
@@ -50,7 +50,7 @@ export function installContextGate(agent, getTerms) {
       messages.flatMap((message) =>
         message.role === 'assistant'
           ? message.content
-              .filter((block) => block.type === 'tool-call' && block.name === LOOKUP_TOOL)
+              .filter((block) => block.type === 'tool-call' && CONTEXT_TOOLS.includes(block.name))
               .map((block) => block.id)
           : [],
       ),

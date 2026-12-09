@@ -2,13 +2,13 @@ English · [简体中文](README.md)
 
 # Session Terms
 
-Keeps the terms and notes for the current session above the input box in DSH, so you can reuse long names without retyping them and the AI knows what they mean when they come up. Scope is the session only, never global or per-project.
+Keeps terms and notes above the DSH input box in three libraries: global, project and session. Click a term to insert it, and the AI reads what the notes say.
 
-I built this during an internship. Discussing problems with an AI meant copying long component names I could not remember, and the only way to get them back was to scroll through old messages looking for the one I needed. Pinning that long name above the input box would have made the conversation flow again. Once a term is saved you can attach a note, and the AI understands what the name refers to the next time you mention it.
+The idea came from working with an AI on a codebase full of long component names. Rather than scroll back through the conversation to find them, pin the names above the input. A term can carry a note, so the AI understands it on the next mention.
 
 ## Install
 
-Compatible with DSH `>=0.2.2-rc.1 <0.3.0-0`; integration-verified against `0.2.2-rc.3`.
+Compatible with DSH `>=0.2.2-rc.5 <0.3.0-0`. The current integration check runs on `0.2.2-rc.5`.
 
 Install from the DSH plugin manager:
 
@@ -18,62 +18,69 @@ Install from the DSH plugin manager:
 
 [npm](https://www.npmjs.com/package/@fairyonthetree/dsh-session-terms) · [GitHub](https://github.com/butterfly301/dsh-session-terms)
 
+## Three libraries
+
+- **Session**: belongs to one conversation. A fork shares the source conversation's library.
+- **Project**: belongs to the current DSH workspace and is shared by every session in it. A chat with no workspace has no project layer.
+- **Global**: applies to every session.
+
+The same name follows the order session, project, global. Deleting the higher term makes the lower one effective again immediately. Names must be unique inside one library and are case-sensitive for English.
+
 ## Usage
 
-The term bar appears above the input box after the first message in a new session.
+The bar appears as soon as the conversation opens.
 
-- **Add.** Click the add icon, fill in the term and its note, and save. You can also select text in a user message or an AI reply and choose "save as term".
-- **Inspect and insert.** Hover a term to read its note, and click it to insert the name into the input box.
-- **Edit and delete.** Right-click a term or open the management panel. A single deletion can be undone within eight seconds.
-- **Color.** Pick a text color in the term editor and both the term bar and the message text in the current session take that color. Changing the color updates older messages, and choosing the default color restores the body color of the current theme.
-- **Find.** Expand the term bar or open the management panel and search by name and note. While collapsed, scroll along the term row to browse.
-- **Order.** Drag terms, or the three-line handle in the management panel. From the keyboard, focus the handle and press Alt with the up or down arrow.
-- **Bulk delete.** In the management panel click the multi-select icon, tick terms, then click the trash icon to confirm. During a search, select-all applies to the current results and other ticked terms stay ticked.
+- **Add**: click the add icon, enter a name and note, and pick the library. You can also select text in a message and choose “Save as term”. If the name already exists in the project or global library, the plugin offers a session override.
+- **View and insert**: hover a term for its note, click it to insert the name at the caret.
+- **Edit and delete**: right-click a term, or open the manager. Editing can move the term to another library. A single delete can be undone within eight seconds.
+- **Color**: pick a text color in the editor, and both the bar and the conversation transcript use it.
+- **Search and reorder**: expand the bar or open the manager to search names and notes. Drag the handle, or focus it and press Alt plus Up or Down. Dragging only reorders inside one library.
+- **Batch delete**: the manager supports multi-select and clearing one library. Project and global changes warn about their cross-session effect.
+- **Agent permission**: the badge at the right of the bar opens the switch between no permission, ask before each change, and full permission.
 
-Names are unique within a term library, and English names are case-sensitive. Saving a name that already exists opens the existing term. Notes accept multiple lines and can be left empty.
+## Left sidebar
 
-If you edit the same term in several windows and the contents conflict, click "load latest" and continue editing.
+A “Terms” entry in the DSH left sidebar opens a full management page. It manages the global library plus every workspace library and its own Agent permission, and an empty workspace can be configured ahead of time. Session terms stay in the bar and the in-session manager.
 
 ## Sessions and data
 
-Terms, notes, order and expansion state are stored per conversation lineage and restored after a restart. Forked sessions, including new sessions created by message rollback, share one term library with the source session; a new session starts empty.
+Terms, notes, order and the expanded state are stored per conversation lineage and survive a restart. A fork, including a conversation created by message rewind, shares the source library; a new conversation starts empty.
 
-Terms from a permanently deleted session need to be cleaned up by hand. Before deleting the session, select all terms in the management panel and delete them.
+Everything lives in DSH's internal storage; no file is written into the project. Deleting a workspace clears its project library and permission automatically, and a failed workspace listing never triggers cleanup.
 
-## How the AI reads notes
+The host has no permanent session deletion, so lineage data is not cleaned up on session deletion. Records created before a conversation's first message are cleaned up once their Session no longer exists.
 
-When a term appears in a user message, the plugin supplies its name and note to the AI. It skips the term while the full content is still in the active context, and supplies it again once the note changes or the content is lost to context compaction and the term comes up again.
+## How AI reads and writes terms
 
-Chinese terms match as consecutive text. English and numeric names match as whole words, case-sensitively. Where matches overlap, the longer term wins.
+**Read**: under every permission level the AI can call `session_terms_lookup` to read the effective terms of this conversation, filter by scope, list all workspaces, or read another workspace's library.
 
-The AI can query the current session's terms through `session_terms_lookup`. Notes act as background material, and explicit statements in the user's current message take precedence. Deleting a term stops further supply, though content the AI already read may remain in its context.
+**Write**: with ask or full permission the AI also gets `session_terms_create`, `session_terms_update` and `session_terms_delete`. Writes are limited to the current session, the current project and the global library; unrelated projects are never writable.
 
-## Examples
+**Approval**: under ask, a write parks and shows a card with the operation, target library, a before and after comparison, and the cross-session effect. Batch creates merge into one card with per-item checkboxes. A rejection may include a reason. The plugin's switch is independent of the DSH host permission mode: even when the host runs with full access, ask still waits for confirmation. Subagents are always read-only.
 
-Save a long name from the project as a term and click it when you need it, without hunting through the conversation or retyping it.
+**Context**: when a user message mentions a term, the plugin supplies its name and note, using the highest-priority definition. After an override appears or is removed, the next mention supplies the new effective definition.
 
-![Saving a long project name and clicking the term to insert it into a message](docs/images/long-term-reuse.png)
+The note is background data, and explicit instructions in the current user message take precedence.
 
-On first mention the AI answers from the note.
+## Screenshots
 
-![The AI reading a term note for the first time and answering about the door it opens and what it costs](docs/images/term-first-match.png)
+![Pin long project names and insert them on demand](docs/images/long-term-reuse.png)
 
-After the note changes, later answers follow the new meaning.
+![First mention, answered from the note](docs/images/term-first-match.png)
 
-![After the note changes to a red door and five sweets, the AI answers from the new note](docs/images/term-note-update.png)
+![After the note changed, answers use the new meaning](docs/images/term-note-update.png)
 
-Give an everyday word a second meaning unrelated to its usual one and the AI answers within that setting.
-
-![The AI answering that an umbrella falls asleep in water, following its term note](docs/images/term-context-meaning.png)
+![A common word given an unrelated meaning, answered from the note](docs/images/term-context-meaning.png)
 
 ## Compatibility
 
-- The compatibility range covers later DSH 0.2.x releases. Context deduplication and chat coloring include host adaptations, so run the integration check after upgrading the host.
-- A plugin that fully replaces DSH's default input area can affect how the term bar appears.
+- Covers DSH `>=0.2.2-rc.5 <0.3.0-0`. Context deduplication, transcript coloring and workspace detection contain host adapters, so run the integration checks after a host upgrade.
+- A plugin that fully replaces the DSH input area can affect the term bar.
+- The host does not yet expose permanent session deletion, so lineage data is not cleaned automatically.
 
 ## Development
 
-After cloning the source from GitHub, run this in the project directory:
+From a clone of the repository:
 
 ```bash
 npm ci --legacy-peer-deps
@@ -81,9 +88,7 @@ npm test
 npm run format:check
 ```
 
-The interface follows the DSH client language and ships in Chinese and English. For adding a language, the module layout and host integration tests, see the [implementation notes](docs/implementation-options.md); for behavior contracts, see the [feature spec](docs/requirements.md).
-
-If this plugin is useful to you, a star on the repo is appreciated.
+The interface follows the DSH client language and ships Chinese and English. See [implementation notes](docs/implementation-options.md) for new languages, module layout and host integration tests, and [requirements](docs/requirements.md) for the behavior contract.
 
 ## License
 

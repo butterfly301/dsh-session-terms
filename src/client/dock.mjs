@@ -1,4 +1,5 @@
 import { createTermHighlighter } from './highlight.mjs';
+import { createApprovalCards } from './approval.mjs';
 import {
   collectSelection,
   dragProps,
@@ -7,12 +8,20 @@ import {
   scrollCollapsedTerms,
 } from './interactions.mjs';
 
+const SCOPE_LABEL = { session: 'scopeSession', project: 'scopeProject', global: 'scopeGlobal' };
+const PERMISSION_LABEL = {
+  deny: 'permissionDeny',
+  ask: 'permissionAsk',
+  allow: 'permissionAllow',
+};
+
 export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInput }) {
   const h = React.createElement;
   const { useEffect, useId, useRef, useState } = React;
   const { button, iconButton, Modal, errorText } = ui;
+  const ApprovalList = createApprovalCards({ React, ui });
 
-  function TermChip({ term, store, busy, onInsert, onContext, t }) {
+  function TermChip({ term, scope, store, busy, onInsert, onContext, t }) {
     const id = useId();
     const ref = useRef(null);
     const tipRef = useRef(null);
@@ -36,7 +45,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
 
     return h(
       'span',
-      { className: 'st-chipwrap', ...dragProps(term, store, busy) },
+      { className: 'st-chipwrap', ...dragProps(term, scope, store, busy) },
       h(
         'button',
         {
@@ -60,13 +69,13 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
           onContextMenu(event) {
             event.preventDefault();
             tipRef.current?.hidePopover?.();
-            onContext(term);
+            onContext({ ...term, scope });
           },
           onKeyDown(event) {
             if (event.key === 'Escape') tipRef.current?.hidePopover?.();
             if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
               event.preventDefault();
-              onContext(term);
+              onContext({ ...term, scope });
             }
           },
         },
@@ -105,6 +114,82 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
     return h('div', { ref, className: 'st-collapsed' }, children);
   }
 
+  /** The three-level switch, reachable from the dock header. */
+  function PermissionBadge({ data, store, busy, t }) {
+    const [open, setOpen] = useState(false);
+    const current = data?.permission ?? 'deny';
+    const anchor = useRef(null);
+    useEffect(() => {
+      if (!open) return;
+      const close = (event) => {
+        if (!anchor.current?.contains(event.target)) setOpen(false);
+      };
+      document.addEventListener('pointerdown', close);
+      return () => document.removeEventListener('pointerdown', close);
+    }, [open]);
+    const choose = (permission) => {
+      setOpen(false);
+      void store.mutate('setPermission', { permission });
+    };
+    return h(
+      'div',
+      { className: 'st-perm', ref: anchor },
+      button(
+        h(
+          'span',
+          { className: 'st-perm-inner' },
+          h('span', { className: 'st-perm-dot', 'data-level': current }),
+          h('span', { className: 'st-perm-text' }, t(PERMISSION_LABEL[current])),
+        ),
+        () => setOpen((value) => !value),
+        {
+          className: 'st-btn st-perm-btn',
+          disabled: busy || !data,
+          title: t('permissionHint'),
+          'aria-label': `${t('permissionBadge')}: ${t(PERMISSION_LABEL[current])}`,
+          'aria-expanded': open,
+          'aria-haspopup': 'menu',
+        },
+      ),
+      open
+        ? h(
+            'div',
+            { className: 'st-perm-menu', role: 'menu' },
+            ['deny', 'ask', 'allow'].map((level) =>
+              h(
+                'button',
+                {
+                  key: level,
+                  type: 'button',
+                  role: 'menuitemradio',
+                  'aria-checked': current === level,
+                  className: 'st-perm-option',
+                  onClick: () => choose(level),
+                },
+                h('span', { className: 'st-perm-dot', 'data-level': level }),
+                t(PERMISSION_LABEL[level]),
+              ),
+            ),
+          )
+        : null,
+    );
+  }
+
+  function Group({ scope, terms, query, chipFor, t }) {
+    const visible = terms.filter((term) => matches(term, query));
+    if (!visible.length) return null;
+    return h(
+      'div',
+      { className: 'st-group', 'data-scope': scope },
+      h('span', { className: 'st-group-label' }, t(SCOPE_LABEL[scope])),
+      h(
+        'div',
+        { className: 'st-grid' },
+        visible.map((term) => chipFor(term, scope)),
+      ),
+    );
+  }
+
   function TermsDock({ sessionId, inputActions, t }) {
     const [state, store] = useTerms(sessionId);
     const [query, setQuery] = useState('');
@@ -124,8 +209,8 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
       };
     }, [sessionId]);
     useEffect(() => {
-      highlighterRef.current?.setTerms(data?.terms ?? []);
-    }, [data?.terms]);
+      highlighterRef.current?.setTerms(data?.effective ?? []);
+    }, [data?.effective]);
     const busy = state.busy || state.loading;
     const expanded = data?.expanded ?? false;
     const searchId = useId();
@@ -152,24 +237,25 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
         }
       },
     };
-    const chips = data?.terms
-      .filter((term) => !expanded || matches(term, query))
-      .map((term) =>
-        h(TermChip, {
-          key: term.id,
-          term,
-          store,
-          busy,
-          onInsert: insertion,
-          onContext: setContextTerm,
-          t,
-        }),
-      );
+    const chipFor = (term, scope) =>
+      h(TermChip, {
+        key: `${scope}:${term.id}`,
+        term,
+        scope,
+        store,
+        busy,
+        onInsert: insertion,
+        onContext: setContextTerm,
+        t,
+      });
+    const collapsedChips = data
+      ? (data.effective ?? []).map((term) => chipFor(term, term.scope))
+      : null;
     const undo = () =>
       button(t('undo'), () => void store.mutate('restore', state.undo), { disabled: busy });
     const retry = () => button(t('retry'), () => void store.load(), { disabled: busy });
     const collapsedContents = data
-      ? chips
+      ? collapsedChips
       : state.error
         ? h(
             'span',
@@ -177,6 +263,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
             errorText(state.error, t),
           )
         : h('span', { className: 'st-status', role: 'status' }, t('loading'));
+    const groups = data?.groups ?? { session: [], project: [], global: [] };
 
     return h(
       React.Fragment,
@@ -197,14 +284,17 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
           h(
             'span',
             { className: 'st-count', 'aria-label': t('total') },
-            data ? String(data.terms.length) : '—',
+            data ? String(data.effective.length) : '—',
           ),
           expanded
             ? h('span', { className: 'st-spacer' })
             : h(CollapsedTerms, null, collapsedContents),
           !expanded && state.undo ? undo() : null,
           !expanded && !data && !busy ? retry() : null,
-          iconButton('add', t('add'), () => store.openEditor({}), { disabled: busy || !data }),
+          h(PermissionBadge, { data, store, busy, t }),
+          iconButton('add', t('add'), () => store.openEditor({ defaultScope: 'session' }), {
+            disabled: busy || !data,
+          }),
           iconButton('manage', t('manage'), () => setManager(true)),
           button(
             h(
@@ -234,6 +324,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
             },
           ),
         ),
+        h(ApprovalList, { approvals: data?.pendingApprovals, store, t }),
         expanded
           ? h(
               React.Fragment,
@@ -247,15 +338,17 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
                 value: query,
                 onChange: (event) => setQuery(event.target.value),
               }),
-              h(
-                'div',
-                { className: 'st-grid' },
-                chips?.length
-                  ? chips
-                  : query
-                    ? h('span', { className: 'st-muted' }, t('noResults'))
-                    : null,
+              ['session', 'project', 'global'].map((scope) =>
+                h(Group, {
+                  key: scope,
+                  scope,
+                  terms: groups[scope] ?? [],
+                  query,
+                  chipFor,
+                  t,
+                }),
               ),
+              h('span', { className: 'st-muted' }, query ? t('noResults') : null),
             )
           : null,
         state.error && (expanded || data)
@@ -287,7 +380,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
         ? h(TermEditor, {
             ...state.editorRequest,
             key: state.editorRequest.term
-              ? `term:${state.editorRequest.term.id}`
+              ? `term:${state.editorRequest.term.scope}:${state.editorRequest.term.id}`
               : `new:${state.editorRequest.initialName ?? ''}`,
             sessionId,
             onClose: () => store.closeEditor(),
@@ -314,7 +407,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
                 'remove',
                 t('remove'),
                 () => {
-                  void store.mutate('delete', { id: contextTerm.id });
+                  void store.mutate('delete', { scope: contextTerm.scope, id: contextTerm.id });
                   setContextTerm(null);
                 },
                 { disabled: busy, className: 'st-btn st-danger' },
@@ -349,17 +442,5 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
     );
   }
 
-  function StartedTermsDock(props) {
-    const started = props.useSession((session) =>
-      Boolean(
-        session &&
-        (session.running ||
-          session.promptAttempted ||
-          (session.blank === false && !session.awaitingFirstTurn)),
-      ),
-    );
-    return started ? h(TermsDock, { ...props, key: props.sessionId }) : null;
-  }
-
-  return { StartedTermsDock, SelectionActions };
+  return { TermsDock, SelectionActions };
 }

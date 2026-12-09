@@ -1,12 +1,48 @@
 import { createColorField } from './color-field.mjs';
+import { termsOfScope } from './interactions.mjs';
 
 export function createTermEditor({ React, useTerms, ui }) {
   const { createElement: h, useId, useRef, useState } = React;
   const { button, Modal, Status } = ui;
   const ColorField = createColorField(React);
 
-  return function TermEditor({ sessionId, term, initialName = '', onClose, t }) {
+  function ScopeSelect({ value, onChange, project, disabled, t }) {
+    return h(
+      'label',
+      { className: 'st-label' },
+      t('scopes'),
+      h(
+        'select',
+        {
+          className: 'st-field st-select',
+          value,
+          disabled,
+          onChange: (event) => onChange(event.target.value),
+        },
+        h('option', { value: 'session' }, t('scopeSession')),
+        h(
+          'option',
+          { value: 'project', disabled: !project },
+          t(project ? 'scopeProject' : 'scopeLocked'),
+        ),
+        h('option', { value: 'global' }, t('scopeGlobal')),
+      ),
+    );
+  }
+
+  return function TermEditor({
+    sessionId,
+    term,
+    initialName = '',
+    underlying = null,
+    defaultScope,
+    onClose,
+    t,
+  }) {
     const [state, store] = useTerms(sessionId);
+    const data = state.data;
+    const baseScope = term?.scope ?? defaultScope ?? 'session';
+    const [scope, setScope] = useState(baseScope);
     const [name, setName] = useState(term?.name ?? initialName);
     const [note, setNote] = useState(term?.note ?? '');
     const [color, setColor] = useState(term?.color ?? null);
@@ -16,10 +52,21 @@ export function createTermEditor({ React, useTerms, ui }) {
     const nameRef = useRef(null);
     const noteRef = useRef(null);
     const errorId = useId();
-    const latest = entry && state.data?.terms.find((item) => item.id === entry.id);
-    const missing = Boolean(entry && state.data && !latest);
+    const entryScope = entry?.scope ?? baseScope;
+    const latest = entry
+      ? termsOfScope(data, entryScope).find((item) => item.id === entry.id)
+      : undefined;
+    const missing = Boolean(entry && data && !latest);
     const conflict = Boolean(entry && latest && latest.version !== entry.version);
     const busy = state.busy || state.loading;
+    const lower =
+      !entry && underlying
+        ? underlying
+        : entry === null && data
+          ? data.all.find(
+              (item) => item.scope !== 'session' && item.name === name && !item.shadowedBy,
+            )
+          : null;
 
     function close() {
       if (!store.getSnapshot().busy) onClose();
@@ -28,19 +75,27 @@ export function createTermEditor({ React, useTerms, ui }) {
     function reloadLatest() {
       const snapshot = store.getSnapshot();
       if (snapshot.busy || snapshot.loading || !snapshot.data) return;
-      const current = entry && snapshot.data.terms.find((item) => item.id === entry.id);
+      const current = entry
+        ? termsOfScope(snapshot.data, entryScope).find((item) => item.id === entry.id)
+        : undefined;
       if (current) {
-        setEntry({ ...current });
+        setEntry({ ...current, scope: entryScope });
         setName(current.name);
         setNote(current.note);
         setColor(current.color ?? null);
       } else {
         // Explicit recovery preserves a deleted term's draft as a new term.
         setEntry(null);
+        setScope('session');
       }
       setNotice(false);
       setInvalid(false);
       nameRef.current?.focus();
+    }
+
+    function editOriginal() {
+      if (!lower) return;
+      store.openEditor({ term: { ...lower, scope: lower.scope } });
     }
 
     async function save(event) {
@@ -53,15 +108,22 @@ export function createTermEditor({ React, useTerms, ui }) {
         nameRef.current?.focus();
         return;
       }
+      if (scope === 'project' && !snapshot.data.project) {
+        setInvalid(true);
+        return;
+      }
       if (entry) {
-        const current = snapshot.data.terms.find((item) => item.id === entry.id);
+        const current = termsOfScope(snapshot.data, entryScope).find(
+          (item) => item.id === entry.id,
+        );
         if (!current || current.version !== entry.version) return;
       }
-      const duplicate = snapshot.data.terms.find(
+      const duplicate = termsOfScope(snapshot.data, scope).find(
         (item) => item.name === clean && item.id !== entry?.id,
       );
       if (duplicate) {
-        setEntry({ ...duplicate });
+        setEntry({ ...duplicate, scope });
+        setScope(scope);
         setName(duplicate.name);
         setNote(duplicate.note);
         setColor(duplicate.color ?? null);
@@ -70,9 +132,28 @@ export function createTermEditor({ React, useTerms, ui }) {
         noteRef.current?.focus();
         return;
       }
+      if (entry && scope !== entryScope) {
+        const targetDuplicate = termsOfScope(snapshot.data, scope).find(
+          (item) => item.name === clean,
+        );
+        if (targetDuplicate) {
+          setInvalid(true);
+          setNotice(false);
+          store.setError({ code: 'duplicate-name' });
+          return;
+        }
+      }
       const payload = entry
-        ? { id: entry.id, expectedVersion: entry.version, name: clean, note, color }
-        : { name: clean, note, color };
+        ? {
+            id: entry.id,
+            expectedVersion: entry.version,
+            scope: entryScope,
+            targetScope: scope === entryScope ? undefined : scope,
+            name: clean,
+            note,
+            color,
+          }
+        : { scope, name: clean, note, color };
       if (await store.mutate(entry ? 'update' : 'create', payload)) onClose();
     }
 
@@ -85,6 +166,21 @@ export function createTermEditor({ React, useTerms, ui }) {
         h(
           'div',
           { className: 'st-body', style: { padding: 0 } },
+          h(ScopeSelect, {
+            value: scope,
+            onChange: setScope,
+            project: Boolean(data?.project),
+            disabled: busy,
+            t,
+          }),
+          lower
+            ? h(
+                'div',
+                { className: 'st-notice', role: 'status' },
+                h('span', null, t('underlyingExists')),
+                button(t('editOriginal'), editOriginal),
+              )
+            : null,
           h(
             'label',
             { className: 'st-label' },

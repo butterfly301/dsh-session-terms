@@ -255,7 +255,7 @@ test('production terms store uses HTTP for mutation, conflict refresh and undo r
   assert.equal(await store.mutate('delete', { id: term.id }), true);
   assert.equal(store.getSnapshot().data.terms.length, 1);
   const undo = store.getSnapshot().undo;
-  assert.deepEqual(undo, { term, index: 0 });
+  assert.deepEqual(undo, { scope: 'session', term, index: 0 });
   assert.equal(await store.mutate('restore', undo), true);
   assert.deepEqual(store.getSnapshot().data.terms[0], term);
   assert.equal(store.getSnapshot().undo, null);

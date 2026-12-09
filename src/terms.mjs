@@ -4,10 +4,30 @@ import { findTermOccurrences } from './matching.mjs';
 
 export const DOMAIN_NAME = 'session_terms';
 export const LOOKUP_TOOL = 'session_terms_lookup';
+export const CREATE_TOOL = 'session_terms_create';
+export const UPDATE_TOOL = 'session_terms_update';
+export const DELETE_TOOL = 'session_terms_delete';
+export const WRITE_TOOLS = [CREATE_TOOL, UPDATE_TOOL, DELETE_TOOL];
+export const CONTEXT_TOOLS = [LOOKUP_TOOL, CREATE_TOOL, UPDATE_TOOL];
 export const SOURCE_KIND = 'session-terms';
 
 export function emptyState() {
   return { revision: 0, expanded: false, terms: [] };
+}
+
+/** An untouched scoped library. Session libraries add `expanded` on top. */
+export function emptyLibrary() {
+  return { revision: 0, terms: [] };
+}
+
+/** Encode one logical library key for a storage table. */
+export function recordKey(key) {
+  return Buffer.from(key, 'utf8').toString('base64url');
+}
+
+/** Recover the logical key of one stored record. */
+export function logicalKeyOf(record) {
+  return Buffer.from(record, 'base64url').toString('utf8');
 }
 
 export function renderTerm(term) {
@@ -194,7 +214,6 @@ export function createTermsRepository(table) {
   const assertKey = (key) => {
     if (typeof key !== 'string' || !key) throw new TermsError('invalid-session');
   };
-  const recordKey = (key) => Buffer.from(key, 'utf8').toString('base64url');
   const get = (key) => {
     assertKey(key);
     return structuredClone(table.get(recordKey(key)) ?? emptyState());

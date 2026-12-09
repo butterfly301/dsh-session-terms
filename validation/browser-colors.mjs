@@ -2,7 +2,8 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { createTermsRepository, TermsError } from '../src/terms.mjs';
+import { TermsError } from '../src/terms.mjs';
+import { createScopedTermsRepository } from '../src/repository.mjs';
 
 // Isolated in-memory fixture. Run with `node validation/browser-colors.mjs`.
 // Importing this module neither builds the frontend nor starts a server.
@@ -58,14 +59,37 @@ async function readCommand(request) {
 }
 
 export async function startColorFixture({ port = 0 } = {}) {
-  const records = new Map();
-  const repository = createTermsRepository({
-    get: (key) => records.get(key),
-    async put(key, value) {
-      records.set(key, structuredClone(value));
-    },
+  function table() {
+    const store = new Map();
+    return {
+      get: (key) => store.get(key),
+      async put(key, value) {
+        store.set(key, structuredClone(value));
+      },
+      async delete(key) {
+        return store.delete(key);
+      },
+      async deleteMany(keys) {
+        let removed = 0;
+        for (const key of keys) removed += store.delete(key) ? 1 : 0;
+        return removed;
+      },
+      keys: () => store.keys(),
+      entries: () => store.entries(),
+      get size() {
+        return store.size;
+      },
+    };
+  }
+  const repository = createScopedTermsRepository({
+    sessions: table(),
+    projects: table(),
+    globals: table(),
+    settings: table(),
   });
-  for (const term of seedTerms) await repository.call(sessionId, 'create', term);
+  const context = { sessionKey: sessionId, projectId: null };
+  for (const term of seedTerms)
+    await repository.call(context, 'create', { scope: 'session', ...term });
   let script;
   const server = createServer(async (request, response) => {
     const origin = `http://127.0.0.1:${server.address().port}`;
@@ -90,7 +114,9 @@ export async function startColorFixture({ port = 0 } = {}) {
         }
         const command = await readCommand(request);
         if (command.sessionId !== sessionId) throw new TermsError('invalid-session');
-        json(response, 200, await repository.call(sessionId, command.action, command.payload));
+        const result = await repository.call(context, command.action, command.payload);
+        const state = result.state ? { ...result.state, pendingApprovals: [] } : undefined;
+        json(response, 200, state ? { ...result, state } : result);
       } else if (request.method === 'GET' && request.url === '/fixture.js') {
         script ??= build({
           entryPoints: [fileURLToPath(new URL('./browser-colors-entry.mjs', import.meta.url))],

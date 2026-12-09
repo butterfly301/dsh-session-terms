@@ -8,11 +8,12 @@
   }
 
   // src/client/state.mjs
-  function validState(state) {
-    if (!state || !Number.isSafeInteger(state.revision) || state.revision < 0 || typeof state.expanded !== "boolean" || !Array.isArray(state.terms))
-      return false;
-    const ids = /* @__PURE__ */ new Set(), names = /* @__PURE__ */ new Set();
-    return state.terms.every((term) => {
+  var PERMISSIONS = ["deny", "ask", "allow"];
+  function validTerms(terms) {
+    if (!Array.isArray(terms)) return false;
+    const ids = /* @__PURE__ */ new Set();
+    const names = /* @__PURE__ */ new Set();
+    return terms.every((term) => {
       if (!term || typeof term.id !== "string" || !term.id || typeof term.name !== "string" || !term.name.trim() || term.name !== term.name.trim() || typeof term.note !== "string" || term.color != null && !isTermColor(term.color) || !Number.isSafeInteger(term.version) || term.version < 1 || !Number.isSafeInteger(term.order) || term.order < 0 || ids.has(term.id) || names.has(term.name))
         return false;
       ids.add(term.id);
@@ -20,15 +21,89 @@
       return true;
     });
   }
-  var normalized = (state) => ({
-    ...state,
-    terms: state.terms.map((term) => ({ ...term })).sort((a, b) => a.order - b.order)
-  });
+  function validData(data) {
+    if (!data || !Number.isSafeInteger(data.revision) || data.revision < 0) return false;
+    if (!data.session) {
+      return typeof data.expanded === "boolean" && validTerms(data.terms);
+    }
+    if (typeof data.expanded !== "boolean" || !PERMISSIONS.includes(data.permission) || !validTerms(data.terms) || !validTerms(data.session?.terms) || !validTerms(data.global?.terms) || !(data.project === null || data.project === void 0 || validTerms(data.project.terms)) || !Array.isArray(data.effective) || !data.groups || !Array.isArray(data.groups.session) || !Array.isArray(data.groups.project) || !Array.isArray(data.groups.global) || !Array.isArray(data.all))
+      return false;
+    const terms = [...data.session.terms, ...data.global.terms, ...data.project?.terms ?? []];
+    return terms.every((term) => Number.isSafeInteger(term.order));
+  }
+  var sorted = (terms) => [...terms ?? []].sort((a, b) => a.order - b.order).map((term) => ({ ...term }));
+  function normalized(state) {
+    if (!state.session) {
+      const terms = sorted(state.terms);
+      const effective = terms.map((term) => ({ ...term, scope: "session", shadowedBy: null }));
+      return {
+        ...state,
+        terms,
+        session: { revision: state.revision, terms },
+        project: null,
+        global: { revision: 0, terms: [] },
+        effective,
+        groups: { session: effective, project: [], global: [] },
+        all: effective,
+        permission: state.permission ?? "deny",
+        projectId: null,
+        pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
+      };
+    }
+    const session = { revision: state.session.revision, terms: sorted(state.session.terms) };
+    const global = { revision: state.global.revision, terms: sorted(state.global.terms) };
+    const project = state.project ? { revision: state.project.revision, terms: sorted(state.project.terms) } : null;
+    return {
+      ...state,
+      session,
+      global,
+      project,
+      terms: sorted(state.terms ?? state.effective ?? []),
+      effective: (state.effective ?? []).map((term) => ({ ...term })),
+      groups: {
+        session: (state.groups?.session ?? []).map((term) => ({ ...term })),
+        project: (state.groups?.project ?? []).map((term) => ({ ...term })),
+        global: (state.groups?.global ?? []).map((term) => ({ ...term }))
+      },
+      all: (state.all ?? []).map((term) => ({ ...term })),
+      pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
+    };
+  }
   var errorOf = (result) => result?.ok === false ? {
     ...typeof result.error === "object" && result.error ? result.error : {},
     code: result.code ?? result.error?.code ?? "failed"
   } : { code: "invalid" };
   var internals = /* @__PURE__ */ new WeakMap();
+  function revisionOf(data, scope) {
+    if (scope === "global") return data.global?.revision ?? 0;
+    if (scope === "project") return data.project?.revision ?? 0;
+    return data.session?.revision ?? data.revision;
+  }
+  function libraryOf(data, scope) {
+    if (scope === "global") return data.global;
+    if (scope === "project") return data.project;
+    return data.session ?? { revision: data.revision, terms: data.terms };
+  }
+  function withoutTerm(data, scope, id) {
+    if (!data?.session) {
+      return { ...data, terms: (data?.terms ?? []).filter((term) => term.id !== id) };
+    }
+    const drop = (terms) => (terms ?? []).filter((term) => term.id !== id);
+    return {
+      ...data,
+      terms: drop(data.terms),
+      effective: drop(data.effective),
+      all: drop(data.all),
+      groups: {
+        session: drop(data.groups?.session),
+        project: drop(data.groups?.project),
+        global: drop(data.groups?.global)
+      },
+      session: scope === "session" ? { ...data.session, terms: drop(data.session.terms) } : data.session,
+      project: scope === "project" && data.project ? { ...data.project, terms: drop(data.project.terms) } : data.project,
+      global: scope === "global" ? { ...data.global, terms: drop(data.global.terms) } : data.global
+    };
+  }
   function makeStore(sessionId, request, options, lifecycle) {
     const schedule = options.setTimeout ?? globalThis.setTimeout;
     const cancel = options.clearTimeout ?? globalThis.clearTimeout;
@@ -71,7 +146,7 @@
         try {
           const result = await call("get", {});
           if (!alive) return false;
-          if (result?.ok === true && validState(result.state) && (!snapshot.data || result.state.revision >= snapshot.data.revision)) {
+          if (result?.ok === true && validData(result.state) && (!snapshot.data || result.state.revision >= snapshot.data.revision)) {
             publish({ data: normalized(result.state), ...preserveError ? {} : { error: null } });
             return true;
           }
@@ -114,25 +189,23 @@
       async mutate(action, payload = {}) {
         if (!alive || writing || pendingLoad || !snapshot.data) return false;
         const previous = snapshot.data;
+        const scope = payload.scope ?? "session";
+        const expectedRevision = revisionOf(previous, scope);
         writing = true;
-        publish({
-          busy: true,
-          error: null,
-          ...action === "delete" ? {
-            data: { ...previous, terms: previous.terms.filter((term) => term.id !== payload.id) }
-          } : {}
-        });
+        const optimistic = action === "delete" && libraryOf(previous, scope) ? { data: withoutTerm(previous, scope, payload.id) } : {};
+        publish({ busy: true, error: null, ...optimistic });
         lifecycle();
         try {
-          const result = await call(action, { ...payload, expectedRevision: previous.revision });
+          const result = await call(action, { ...payload, scope, expectedRevision });
           if (!alive) return false;
-          if (result?.ok === true && validState(result.state) && result.state.revision >= previous.revision) {
+          if (result?.ok === true && validData(result.state) && result.state.revision >= previous.revision) {
             publish({ data: normalized(result.state), error: null });
             if (action === "delete") {
-              const index = previous.terms.findIndex((term) => term.id === payload.id);
+              const library = libraryOf(previous, scope);
+              const index = library?.terms.findIndex((term) => term.id === payload.id) ?? -1;
               if (index >= 0) {
                 cancel(undoTimer);
-                publish({ undo: { term: previous.terms[index], index } });
+                publish({ undo: { scope, term: library.terms[index], index } });
                 undoTimer = schedule(() => {
                   undoTimer = void 0;
                   publish({ undo: null });
@@ -155,6 +228,16 @@
           publish({ busy: false });
           lifecycle();
         }
+      },
+      /** Answer one pending approval card, then publish the refreshed snapshot. */
+      async resolveApproval(payload) {
+        if (!alive) return false;
+        const result = await call("resolveApproval", payload);
+        if (!alive) return false;
+        if (result?.ok === true && validData(result.state))
+          publish({ data: normalized(result.state) });
+        else publish({ error: errorOf(result) });
+        return result?.ok === true;
       },
       openEditor: (editorRequest) => publish({ editorRequest, error: null }),
       closeEditor: () => publish({ editorRequest: null }),
@@ -898,13 +981,152 @@
     };
   }
 
+  // src/client/interactions.mjs
+  var DRAG_TYPE = "application/x-dsh-session-term";
+  function matches(term, query) {
+    return `${term.name}
+${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+  }
+  function termsOfScope(data, scope) {
+    if (!data) return [];
+    if (scope === "global") return data.global.terms;
+    if (scope === "project") return data.project?.terms ?? [];
+    return data.session.terms;
+  }
+  function reorder(store, scope, sourceId, targetId) {
+    const data = store.getSnapshot().data;
+    if (!data || sourceId === targetId) return;
+    const terms = termsOfScope(data, scope);
+    const ids = terms.map((term) => term.id);
+    const from = ids.indexOf(sourceId);
+    const to = ids.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    ids.splice(from, 1);
+    ids.splice(to, 0, sourceId);
+    if (scope === "project" && !data.project) return;
+    void store.mutate("reorder", { scope, ids });
+  }
+  function dragProps(term, scope, store, disabled) {
+    return {
+      draggable: !disabled,
+      "data-scope": scope,
+      onDragStart(event) {
+        if (disabled) {
+          event.preventDefault();
+          return;
+        }
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ scope, id: term.id }));
+      },
+      onDragOver(event) {
+        if (disabled || ![...event.dataTransfer.types].includes(DRAG_TYPE)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+      },
+      onDrop(event) {
+        if (disabled) return;
+        let payload;
+        try {
+          payload = JSON.parse(event.dataTransfer.getData(DRAG_TYPE));
+        } catch {
+          return;
+        }
+        if (!payload || payload.scope !== scope) {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        reorder(store, scope, payload.id, term.id);
+      }
+    };
+  }
+  function scrollCollapsedTerms(event, element) {
+    if (event.ctrlKey || !element || element.scrollWidth <= element.clientWidth) return;
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    const scale = event.deltaMode === 1 ? 28 : event.deltaMode === 2 ? element.clientWidth : 1;
+    event.preventDefault();
+    element.scrollLeft = Math.max(
+      0,
+      Math.min(element.scrollWidth - element.clientWidth, element.scrollLeft + delta * scale)
+    );
+  }
+  function quoteSelection({ readText, inputActions, clearSelection, dismiss }) {
+    const text = readText();
+    if (text === null) {
+      dismiss();
+      return;
+    }
+    if (!inputActions.insertQuote(text)) return;
+    clearSelection();
+    dismiss();
+  }
+  function collectSelection({ readText, clearSelection, dismiss }, store) {
+    const text = readText();
+    if (typeof text !== "string" || !text.trim()) {
+      store.setError({ code: "selectionExpired" });
+      dismiss();
+      return;
+    }
+    const name = text.trim();
+    const data = store.getSnapshot().data;
+    const sessionTerms = data?.session?.terms ?? data?.terms ?? [];
+    const existing = sessionTerms.find((term) => term.name === name);
+    if (existing) {
+      store.openEditor({ term: existing });
+    } else {
+      const lower = data?.all?.find(
+        (term) => term.scope !== "session" && term.name === name && !term.shadowedBy
+      );
+      store.openEditor({
+        initialName: name,
+        ...lower ? { underlying: { scope: lower.scope, term: lower } } : {}
+      });
+    }
+    clearSelection();
+    dismiss();
+  }
+
   // src/client/editor.mjs
   function createTermEditor({ React, useTerms, ui }) {
     const { createElement: h, useId, useRef, useState } = React;
     const { button, Modal, Status } = ui;
     const ColorField = createColorField(React);
-    return function TermEditor({ sessionId, term, initialName = "", onClose, t }) {
+    function ScopeSelect({ value, onChange, project, disabled, t }) {
+      return h(
+        "label",
+        { className: "st-label" },
+        t("scopes"),
+        h(
+          "select",
+          {
+            className: "st-field st-select",
+            value,
+            disabled,
+            onChange: (event) => onChange(event.target.value)
+          },
+          h("option", { value: "session" }, t("scopeSession")),
+          h(
+            "option",
+            { value: "project", disabled: !project },
+            t(project ? "scopeProject" : "scopeLocked")
+          ),
+          h("option", { value: "global" }, t("scopeGlobal"))
+        )
+      );
+    }
+    return function TermEditor({
+      sessionId,
+      term,
+      initialName = "",
+      underlying = null,
+      defaultScope,
+      onClose,
+      t
+    }) {
       const [state, store] = useTerms(sessionId);
+      const data = state.data;
+      const baseScope = term?.scope ?? defaultScope ?? "session";
+      const [scope, setScope] = useState(baseScope);
       const [name, setName] = useState(term?.name ?? initialName);
       const [note, setNote] = useState(term?.note ?? "");
       const [color, setColor] = useState(term?.color ?? null);
@@ -914,28 +1136,37 @@
       const nameRef = useRef(null);
       const noteRef = useRef(null);
       const errorId = useId();
-      const latest = entry && state.data?.terms.find((item) => item.id === entry.id);
-      const missing = Boolean(entry && state.data && !latest);
+      const entryScope = entry?.scope ?? baseScope;
+      const latest = entry ? termsOfScope(data, entryScope).find((item) => item.id === entry.id) : void 0;
+      const missing = Boolean(entry && data && !latest);
       const conflict = Boolean(entry && latest && latest.version !== entry.version);
       const busy = state.busy || state.loading;
+      const lower = !entry && underlying ? underlying : entry === null && data ? data.all.find(
+        (item) => item.scope !== "session" && item.name === name && !item.shadowedBy
+      ) : null;
       function close() {
         if (!store.getSnapshot().busy) onClose();
       }
       function reloadLatest() {
         const snapshot = store.getSnapshot();
         if (snapshot.busy || snapshot.loading || !snapshot.data) return;
-        const current = entry && snapshot.data.terms.find((item) => item.id === entry.id);
+        const current = entry ? termsOfScope(snapshot.data, entryScope).find((item) => item.id === entry.id) : void 0;
         if (current) {
-          setEntry({ ...current });
+          setEntry({ ...current, scope: entryScope });
           setName(current.name);
           setNote(current.note);
           setColor(current.color ?? null);
         } else {
           setEntry(null);
+          setScope("session");
         }
         setNotice(false);
         setInvalid(false);
         nameRef.current?.focus();
+      }
+      function editOriginal() {
+        if (!lower) return;
+        store.openEditor({ term: { ...lower, scope: lower.scope } });
       }
       async function save(event) {
         event.preventDefault();
@@ -947,15 +1178,22 @@
           nameRef.current?.focus();
           return;
         }
+        if (scope === "project" && !snapshot.data.project) {
+          setInvalid(true);
+          return;
+        }
         if (entry) {
-          const current = snapshot.data.terms.find((item) => item.id === entry.id);
+          const current = termsOfScope(snapshot.data, entryScope).find(
+            (item) => item.id === entry.id
+          );
           if (!current || current.version !== entry.version) return;
         }
-        const duplicate = snapshot.data.terms.find(
+        const duplicate = termsOfScope(snapshot.data, scope).find(
           (item) => item.name === clean && item.id !== entry?.id
         );
         if (duplicate) {
-          setEntry({ ...duplicate });
+          setEntry({ ...duplicate, scope });
+          setScope(scope);
           setName(duplicate.name);
           setNote(duplicate.note);
           setColor(duplicate.color ?? null);
@@ -964,7 +1202,26 @@
           noteRef.current?.focus();
           return;
         }
-        const payload = entry ? { id: entry.id, expectedVersion: entry.version, name: clean, note, color } : { name: clean, note, color };
+        if (entry && scope !== entryScope) {
+          const targetDuplicate = termsOfScope(snapshot.data, scope).find(
+            (item) => item.name === clean
+          );
+          if (targetDuplicate) {
+            setInvalid(true);
+            setNotice(false);
+            store.setError({ code: "duplicate-name" });
+            return;
+          }
+        }
+        const payload = entry ? {
+          id: entry.id,
+          expectedVersion: entry.version,
+          scope: entryScope,
+          targetScope: scope === entryScope ? void 0 : scope,
+          name: clean,
+          note,
+          color
+        } : { scope, name: clean, note, color };
         if (await store.mutate(entry ? "update" : "create", payload)) onClose();
       }
       return h(
@@ -976,6 +1233,19 @@
           h(
             "div",
             { className: "st-body", style: { padding: 0 } },
+            h(ScopeSelect, {
+              value: scope,
+              onChange: setScope,
+              project: Boolean(data?.project),
+              disabled: busy,
+              t
+            }),
+            lower ? h(
+              "div",
+              { className: "st-notice", role: "status" },
+              h("span", null, t("underlyingExists")),
+              button(t("editOriginal"), editOriginal)
+            ) : null,
             h(
               "label",
               { className: "st-label" },
@@ -1037,104 +1307,54 @@
     };
   }
 
-  // src/client/interactions.mjs
-  var DRAG_TYPE = "application/x-dsh-session-term";
-  function matches(term, query) {
-    return `${term.name}
-${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
-  }
-  function reorder(store, sourceId, targetId) {
-    const data = store.getSnapshot().data;
-    if (!data || sourceId === targetId) return;
-    const ids = data.terms.map((term) => term.id);
-    const from = ids.indexOf(sourceId);
-    const to = ids.indexOf(targetId);
-    if (from < 0 || to < 0) return;
-    ids.splice(from, 1);
-    ids.splice(to, 0, sourceId);
-    void store.mutate("reorder", { ids });
-  }
-  function dragProps(term, store, disabled) {
-    return {
-      draggable: !disabled,
-      onDragStart(event) {
-        if (disabled) {
-          event.preventDefault();
-          return;
-        }
-        event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData(DRAG_TYPE, term.id);
-      },
-      onDragOver(event) {
-        if (disabled || ![...event.dataTransfer.types].includes(DRAG_TYPE)) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-      },
-      onDrop(event) {
-        if (disabled) return;
-        const id = event.dataTransfer.getData(DRAG_TYPE);
-        if (!id) return;
-        event.preventDefault();
-        reorder(store, id, term.id);
-      }
-    };
-  }
-  function scrollCollapsedTerms(event, element) {
-    if (event.ctrlKey || !element || element.scrollWidth <= element.clientWidth) return;
-    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-    const scale = event.deltaMode === 1 ? 28 : event.deltaMode === 2 ? element.clientWidth : 1;
-    event.preventDefault();
-    element.scrollLeft = Math.max(
-      0,
-      Math.min(element.scrollWidth - element.clientWidth, element.scrollLeft + delta * scale)
-    );
-  }
-  function quoteSelection({ readText, inputActions, clearSelection, dismiss }) {
-    const text = readText();
-    if (text === null) {
-      dismiss();
-      return;
-    }
-    if (!inputActions.insertQuote(text)) return;
-    clearSelection();
-    dismiss();
-  }
-  function collectSelection({ readText, clearSelection, dismiss }, store) {
-    const text = readText();
-    if (typeof text !== "string" || !text.trim()) {
-      store.setError({ code: "selectionExpired" });
-      dismiss();
-      return;
-    }
-    const name = text.trim();
-    const existing = store.getSnapshot().data?.terms.find((term) => term.name === name);
-    store.openEditor(existing ? { term: existing } : { initialName: name });
-    clearSelection();
-    dismiss();
-  }
-
   // src/client/manager.mjs
+  var PERMISSION_LABEL = {
+    deny: "permissionDeny",
+    ask: "permissionAsk",
+    allow: "permissionAllow"
+  };
+  var SCOPE_LABEL = { session: "scopeSession", project: "scopeProject", global: "scopeGlobal" };
   function createManager({ React, useTerms, ui, TermEditor }) {
     const { createElement: h, useEffect, useId, useState } = React;
     const { button, iconButton, Modal, Status, errorText } = ui;
+    function PermissionSwitch({ data, store, busy, t }) {
+      return h(
+        "div",
+        { className: "st-perm-row", role: "group", "aria-label": t("permissionBadge") },
+        h("span", { className: "st-perm-caption" }, t("permissionBadge")),
+        ["deny", "ask", "allow"].map(
+          (level) => button(
+            t(PERMISSION_LABEL[level]),
+            () => void store.mutate("setPermission", { permission: level }),
+            {
+              className: `st-btn st-perm-choice${data?.permission === level ? " st-perm-active" : ""}`,
+              disabled: busy || !data,
+              "aria-pressed": data?.permission === level
+            }
+          )
+        )
+      );
+    }
     return function Manager({ sessionId, onClose, t }) {
       const [state, store] = useTerms(sessionId);
       useEffect(() => {
         void store.load();
       }, [store]);
+      const data = state.data;
       const [query, setQuery] = useState("");
+      const [tab, setTab] = useState("session");
       const [editor, setEditor] = useState(null);
       const [selecting, setSelecting] = useState(false);
       const [selected, setSelected] = useState(() => /* @__PURE__ */ new Set());
-      const [pendingDelete, setPendingDelete] = useState(null);
+      const [pending, setPending] = useState(null);
       const searchId = useId();
-      const terms = state.data?.terms ?? [];
       const busy = state.busy || state.loading;
-      const nestedOpen = editor !== null || pendingDelete !== null;
+      const nestedOpen = editor !== null || pending !== null;
+      const hasProject = Boolean(data?.project);
+      const activeTab = tab === "project" && !hasProject ? "all" : tab;
+      const scoped = activeTab !== "all";
+      const terms = scoped ? termsOfScope(data, activeTab) : data?.all ?? [];
       const visible = terms.filter((term) => matches(term, query));
-      const selectedIds = terms.filter((term) => selected.has(term.id)).map((term) => term.id);
-      const confirmedIds = pendingDelete === null ? null : new Set(pendingDelete);
-      const remainingIds = confirmedIds ? terms.filter((term) => confirmedIds.has(term.id)).map((term) => term.id) : [];
       const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
       function parentAvailable() {
         const snapshot = store.getSnapshot();
@@ -1152,53 +1372,71 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           return next;
         });
       }
+      function visibleIds() {
+        if (!scoped || !store.getSnapshot().data) return [];
+        return termsOfScope(store.getSnapshot().data, activeTab).filter((term) => matches(term, query)).map((term) => term.id);
+      }
       function toggleAll() {
         if (!parentAvailable() || !selecting) return;
-        const currentVisible = store.getSnapshot().data.terms.filter((term) => matches(term, query));
+        const ids = visibleIds();
         setSelected((previous) => {
           const next = new Set(previous);
-          const remove = currentVisible.length > 0 && currentVisible.every((term) => next.has(term.id));
-          for (const term of currentVisible) {
-            if (remove) next.delete(term.id);
-            else next.add(term.id);
+          const remove = ids.length > 0 && ids.every((id) => next.has(id));
+          for (const id of ids) {
+            if (remove) next.delete(id);
+            else next.add(id);
           }
           return next;
         });
       }
       function openEditor(term) {
         if (!parentAvailable() || selecting && term) return;
-        const current = term && store.getSnapshot().data.terms.find((item) => item.id === term.id);
+        const scope = term?.scope ?? (scoped ? activeTab : "session");
+        const current = term ? termsOfScope(store.getSnapshot().data, term.scope).find((item) => item.id === term.id) : void 0;
         if (term && !current) return;
-        setEditor(current ? { term: current } : {});
+        setEditor(current ? { term: { ...current, scope: term.scope } } : { defaultScope: scope });
       }
-      function removeTerm(id) {
+      function removeTerm(term) {
         if (!parentAvailable() || selecting) return;
-        if (store.getSnapshot().data.terms.some((term) => term.id === id)) {
-          void store.mutate("delete", { id });
-        }
+        if (termsOfScope(store.getSnapshot().data, term.scope).some((item) => item.id === term.id))
+          void store.mutate("delete", { scope: term.scope, id: term.id });
       }
       function beginDelete() {
         if (!parentAvailable() || !selecting) return;
-        const ids = store.getSnapshot().data.terms.filter((term) => selected.has(term.id)).map((term) => term.id);
-        if (ids.length) setPendingDelete(ids);
+        const ids = termsOfScope(store.getSnapshot().data, activeTab).filter((term) => selected.has(term.id)).map((term) => term.id);
+        if (ids.length) setPending({ kind: "delete", scope: activeTab, ids });
       }
-      function dismissDelete() {
-        if (!store.getSnapshot().busy) setPendingDelete(null);
+      function beginClear() {
+        if (!parentAvailable() || !scoped) return;
+        if (termsOfScope(store.getSnapshot().data, activeTab).length)
+          setPending({ kind: "clear", scope: activeTab });
       }
-      async function deleteSelected() {
+      function dismiss() {
+        if (!store.getSnapshot().busy) setPending(null);
+      }
+      async function confirmPending() {
         const snapshot = store.getSnapshot();
-        if (!snapshot.data || snapshot.busy || snapshot.loading || pendingDelete === null) return;
-        const chosen = new Set(pendingDelete);
-        const ids = snapshot.data.terms.filter((term) => chosen.has(term.id)).map((term) => term.id);
+        if (!snapshot.data || snapshot.busy || snapshot.loading || pending === null) return;
+        if (pending.kind === "clear") {
+          if (await store.mutate("clear", { scope: pending.scope })) {
+            setSelected(/* @__PURE__ */ new Set());
+            setPending(null);
+          }
+          return;
+        }
+        const chosen = new Set(pending.ids);
+        const ids = termsOfScope(snapshot.data, pending.scope).filter((term) => chosen.has(term.id)).map((term) => term.id);
         if (!ids.length) return;
-        if (await store.mutate("deleteMany", { ids })) {
-          setSelected((previous) => new Set([...previous].filter((id) => !chosen.has(id))));
-          setPendingDelete(null);
+        if (await store.mutate("deleteMany", { scope: pending.scope, ids })) {
+          setSelected(/* @__PURE__ */ new Set());
+          setPending(null);
         }
       }
+      const remaining = pending?.kind === "delete" ? termsOfScope(data, pending.scope).filter((term) => new Set(pending.ids).has(term.id)).map((term) => term.id).length : 0;
       function renderRow(term) {
-        const drag = dragProps(term, store, busy || selecting || nestedOpen);
+        const drag = dragProps(term, term.scope, store, busy || selecting || nestedOpen || !scoped);
         const checked = selected.has(term.id);
+        const shadowedLabel = term.shadowedBy === "session" ? t("shadowedBySession") : term.shadowedBy === "project" ? t("shadowedByProject") : null;
         const handle = selecting ? h(
           "label",
           { className: "st-select-control" },
@@ -1209,25 +1447,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             disabled: busy || nestedOpen,
             "aria-label": `${t(checked ? "deselectTerm" : "selectTerm")} ${term.name}`,
             onChange: () => toggleSelected(term.id)
-          }),
-          h(
-            "svg",
-            {
-              width: 12,
-              height: 12,
-              viewBox: "0 0 16 16",
-              "aria-hidden": true,
-              focusable: "false"
-            },
-            h("path", {
-              d: "m3 8 3 3 7-7",
-              fill: "none",
-              stroke: "currentColor",
-              strokeWidth: 2,
-              strokeLinecap: "round",
-              strokeLinejoin: "round"
-            })
-          )
+          })
         ) : h(
           "button",
           {
@@ -1235,21 +1455,21 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             className: "st-btn st-drag-handle",
             draggable: drag.draggable,
             onDragStart: (event) => {
-              if (parentAvailable() && !selecting) drag.onDragStart(event);
+              if (parentAvailable() && !selecting && scoped) drag.onDragStart(event);
               else event.preventDefault();
             },
-            disabled: busy || nestedOpen,
+            disabled: busy || nestedOpen || !scoped,
             title: t("drag"),
             "aria-label": `${t("drag")} ${term.name}`,
             onKeyDown: (event) => {
               if (!event.altKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
               event.preventDefault();
-              if (!parentAvailable() || selecting) return;
-              const currentTerms = store.getSnapshot().data.terms;
-              const index = currentTerms.findIndex((item) => item.id === term.id);
+              if (!parentAvailable() || selecting || !scoped) return;
+              const current = termsOfScope(store.getSnapshot().data, activeTab);
+              const index = current.findIndex((item) => item.id === term.id);
               if (index < 0) return;
-              const target = currentTerms[index + (event.key === "ArrowUp" ? -1 : 1)];
-              if (target) reorder(store, term.id, target.id);
+              const target = current[index + (event.key === "ArrowUp" ? -1 : 1)];
+              if (target) reorder(store, activeTab, term.id, target.id);
             }
           },
           h(
@@ -1267,14 +1487,15 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         return h(
           "li",
           {
-            key: term.id,
+            key: `${term.scope}:${term.id}`,
             className: "st-row",
             "data-selected": selecting && checked,
+            "data-shadowed": Boolean(term.shadowedBy),
             onDragOver: (event) => {
-              if (parentAvailable() && !selecting) drag.onDragOver(event);
+              if (parentAvailable() && !selecting && scoped) drag.onDragOver(event);
             },
             onDrop: (event) => {
-              if (parentAvailable() && !selecting) drag.onDrop(event);
+              if (parentAvailable() && !selecting && scoped) drag.onDrop(event);
             }
           },
           handle,
@@ -1284,7 +1505,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             h(
               "div",
               { className: "st-row-name", style: { color: term.color ?? void 0 } },
-              term.name
+              term.name,
+              h("span", { className: "st-row-scope" }, t(SCOPE_LABEL[term.scope])),
+              shadowedLabel ? h("span", { className: "st-shadowed", title: shadowedLabel }, t("shadowed")) : null
             ),
             h("div", { className: "st-row-note" }, term.note || t("noNote"))
           ),
@@ -1295,7 +1518,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               disabled: busy || nestedOpen,
               "aria-label": `${t("edit")} ${term.name}`
             }),
-            iconButton("remove", t("remove"), () => removeTerm(term.id), {
+            iconButton("remove", t("remove"), () => removeTerm(term), {
               disabled: busy || nestedOpen,
               className: "st-btn st-danger",
               "aria-label": `${t("remove")} ${term.name}`
@@ -1303,12 +1526,43 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           )
         );
       }
+      const impact = pending && pending.scope !== "session" ? t(`impact.${pending.scope}`) : "";
       return h(
         React.Fragment,
         null,
         h(
           Modal,
           { title: t("manageTitle"), wide: true, inert: nestedOpen, onClose: close, t },
+          h(PermissionSwitch, { data, store, busy, t }),
+          h(
+            "div",
+            { className: "st-tabs", role: "tablist" },
+            [
+              ["all", "tabAll"],
+              ["session", "tabSession"],
+              ["project", "tabProject"],
+              ["global", "tabGlobal"]
+            ].map(
+              ([value, label]) => h(
+                "button",
+                {
+                  key: value,
+                  type: "button",
+                  role: "tab",
+                  className: `st-tab${activeTab === value ? " st-tab-active" : ""}`,
+                  "aria-selected": activeTab === value,
+                  disabled: value === "project" && !hasProject,
+                  onClick: () => {
+                    if (nestedOpen) return;
+                    setTab(value);
+                    setSelected(/* @__PURE__ */ new Set());
+                    setSelecting(false);
+                  }
+                },
+                t(label)
+              )
+            )
+          ),
           h(
             "div",
             { className: "st-tools" },
@@ -1325,9 +1579,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               }
             }),
             iconButton("add", t("add"), () => openEditor(), {
-              disabled: busy || !state.data || nestedOpen
+              disabled: busy || !data || nestedOpen
             }),
-            iconButton(
+            scoped ? iconButton(
               "multiSelect",
               t(selecting ? "exitMultiSelect" : "multiSelect"),
               () => {
@@ -1335,12 +1589,16 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 setSelecting((value) => !value);
                 setSelected(/* @__PURE__ */ new Set());
               },
-              { disabled: busy || !state.data || nestedOpen, "aria-pressed": selecting }
-            )
+              { disabled: busy || !data || nestedOpen, "aria-pressed": selecting }
+            ) : null,
+            scoped ? button(t("clear"), beginClear, {
+              className: "st-btn st-danger",
+              disabled: busy || nestedOpen || !terms.length
+            }) : null
           ),
           h(Status, { state, store, t }),
           state.loading ? h("p", { role: "status" }, t("loading")) : null,
-          !state.data && !state.loading ? button(t("retry"), () => {
+          !data && !state.loading ? button(t("retry"), () => {
             const snapshot = store.getSnapshot();
             if (!snapshot.busy && !snapshot.loading && !nestedOpen) void store.load();
           }) : null,
@@ -1349,7 +1607,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             { className: "st-list", "aria-label": t("terms"), "aria-busy": busy },
             visible.map(renderRow)
           ),
-          state.data && !state.loading && !terms.length ? h("p", { className: "st-manager-empty" }, t("managerEmpty")) : state.data && !state.loading && !visible.length ? h("p", { className: "st-manager-empty" }, t("noResults")) : null,
+          data && !state.loading && !terms.length ? h("p", { className: "st-manager-empty" }, scoped ? t("layerEmpty") : t("managerEmpty")) : data && !state.loading && !visible.length ? h("p", { className: "st-manager-empty" }, t("noResults")) : null,
           selecting ? h(
             "div",
             { className: "st-selection-footer" },
@@ -1358,36 +1616,45 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               { className: "st-selection-count", role: "status", "aria-live": "polite" },
               t("selected"),
               " ",
-              String(selectedIds.length)
+              String([...selected].length)
             ),
             button(t(allVisibleSelected ? "deselectAll" : "selectAll"), toggleAll, {
               disabled: busy || !visible.length || nestedOpen
             }),
             iconButton("remove", t("deleteSelected"), beginDelete, {
-              disabled: busy || !selectedIds.length || nestedOpen,
+              disabled: busy || ![...selected].length || nestedOpen,
               className: "st-btn st-danger"
             })
           ) : null
         ),
         editor ? h(TermEditor, { ...editor, sessionId, onClose: () => setEditor(null), t }) : null,
-        pendingDelete !== null ? h(
+        pending !== null ? h(
           Modal,
-          { title: t("deleteSelectedTitle"), onClose: dismissDelete, t },
-          h(
-            "p",
-            { role: "status", "aria-live": "polite" },
-            t("selected"),
-            " ",
-            String(remainingIds.length)
+          {
+            title: t(pending.kind === "clear" ? "clearScopeTitle" : "deleteSelectedTitle"),
+            onClose: dismiss,
+            t
+          },
+          pending.kind === "clear" ? h("p", null, t("clearScopeDetail")) : h(
+            React.Fragment,
+            null,
+            h(
+              "p",
+              { role: "status", "aria-live": "polite" },
+              t("selected"),
+              " ",
+              String(remaining)
+            ),
+            h("p", null, t(remaining ? "deleteSelectedDetail" : "noRemainingSelection"))
           ),
-          h("p", null, t(remainingIds.length ? "deleteSelectedDetail" : "noRemainingSelection")),
+          impact ? h("p", { className: "st-approval-impact" }, impact) : null,
           state.error ? h("p", { className: "st-error", role: "alert" }, errorText(state.error, t)) : null,
           h(
             "div",
             { className: "st-actions" },
-            button(t("cancel"), dismissDelete, { disabled: state.busy, autoFocus: true }),
-            button(t("confirmDelete"), deleteSelected, {
-              disabled: busy || !remainingIds.length,
+            button(t("cancel"), dismiss, { disabled: state.busy, autoFocus: true }),
+            button(t("confirmDelete"), confirmPending, {
+              disabled: busy || pending.kind === "delete" && !remaining,
               className: "st-btn st-danger"
             })
           )
@@ -1713,12 +1980,154 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     };
   }
 
+  // src/client/approval.mjs
+  function createApprovalCards({ React, ui }) {
+    const { createElement: h, useId, useState } = React;
+    const { button } = ui;
+    const ACTION_LABELS = {
+      create: "approvalCreate",
+      update: "approvalUpdate",
+      delete: "approvalDelete",
+      move: "approvalMove"
+    };
+    function Diff({ before, after, t }) {
+      if (!before && !after) return null;
+      return h(
+        "div",
+        { className: "st-approval-diff" },
+        before ? h(
+          "div",
+          { className: "st-approval-side" },
+          h("span", { className: "st-approval-caption" }, t("approvalBefore")),
+          h(
+            "div",
+            { className: "st-approval-name", style: { color: before.color ?? void 0 } },
+            before.name
+          ),
+          before.note ? h("div", { className: "st-row-note" }, before.note) : null
+        ) : null,
+        after ? h(
+          "div",
+          { className: "st-approval-side" },
+          h("span", { className: "st-approval-caption" }, t("approvalAfter")),
+          h(
+            "div",
+            { className: "st-approval-name", style: { color: after.color ?? void 0 } },
+            after.name
+          ),
+          after.note ? h("div", { className: "st-row-note" }, after.note) : null
+        ) : null
+      );
+    }
+    function Card({ approval, store, t }) {
+      const listId = useId();
+      const items = Array.isArray(approval.items) ? approval.items : [];
+      const [checked, setChecked] = useState(() => items.map(() => true));
+      const [reason, setReason] = useState("");
+      const selected = items.length ? checked.map((value, index) => value ? index : -1).filter((index) => index >= 0) : void 0;
+      const decide = (decision) => {
+        void store.resolveApproval({
+          approvalId: approval.approvalId,
+          decision,
+          ...decision === "approve" && selected !== void 0 ? { selectedIndexes: selected } : {},
+          ...decision === "reject" && reason.trim() ? { reason: reason.trim() } : {}
+        });
+      };
+      return h(
+        "div",
+        { className: "st-approval", role: "group", "aria-labelledby": listId },
+        h(
+          "div",
+          { className: "st-approval-head" },
+          h("span", { id: listId, className: "st-approval-title" }, t("approvalTitle")),
+          h(
+            "span",
+            { className: "st-approval-action" },
+            t(ACTION_LABELS[approval.action] ?? "approvalUpdate")
+          ),
+          h(
+            "span",
+            { className: "st-approval-scope" },
+            approval.targetScopeLabel ? `${approval.scopeLabel} → ${approval.targetScopeLabel}` : approval.scopeLabel
+          )
+        ),
+        approval.impact ? h("p", { className: "st-approval-impact" }, approval.impact) : null,
+        items.length ? h(
+          "ul",
+          { className: "st-approval-items" },
+          items.map(
+            (item, index) => h(
+              "li",
+              { key: `${item.name}:${index}`, className: "st-approval-item" },
+              h(
+                "label",
+                { className: "st-select-control" },
+                h("input", {
+                  type: "checkbox",
+                  checked: checked[index],
+                  disabled: items.length === 1,
+                  "aria-label": item.name,
+                  onChange: () => setChecked(
+                    (previous) => previous.map((value, position) => position === index ? !value : value)
+                  )
+                })
+              ),
+              h("span", { className: "st-approval-name" }, item.name),
+              item.note ? h("span", { className: "st-row-note" }, item.note) : null
+            )
+          )
+        ) : h(Diff, { before: approval.before, after: approval.after, t }),
+        h(
+          "label",
+          { className: "st-label st-approval-reason" },
+          t("approvalReason"),
+          h("input", {
+            className: "st-field",
+            value: reason,
+            onChange: (event) => setReason(event.target.value)
+          })
+        ),
+        h(
+          "div",
+          { className: "st-actions" },
+          button(t("approvalReject"), () => decide("reject"), { className: "st-btn st-danger" }),
+          items.length ? h(
+            "span",
+            { className: "st-selection-count", role: "status" },
+            t("approvalSelected"),
+            " ",
+            String(selected.length)
+          ) : null,
+          button(t("approvalApprove"), () => decide("approve"), {
+            className: "st-btn st-primary",
+            disabled: items.length > 0 && selected.length === 0
+          })
+        )
+      );
+    }
+    return function ApprovalList({ approvals, store, t }) {
+      if (!approvals || !approvals.length) return null;
+      return h(
+        "div",
+        { className: "st-approvals", "aria-live": "polite" },
+        approvals.map((approval) => h(Card, { key: approval.approvalId, approval, store, t }))
+      );
+    };
+  }
+
   // src/client/dock.mjs
+  var SCOPE_LABEL2 = { session: "scopeSession", project: "scopeProject", global: "scopeGlobal" };
+  var PERMISSION_LABEL2 = {
+    deny: "permissionDeny",
+    ask: "permissionAsk",
+    allow: "permissionAllow"
+  };
   function createDock({ React, useTerms, ui, TermEditor, Manager, focusInput }) {
     const h = React.createElement;
     const { useEffect, useId, useRef, useState } = React;
     const { button, iconButton, Modal, errorText } = ui;
-    function TermChip({ term, store, busy, onInsert, onContext, t }) {
+    const ApprovalList = createApprovalCards({ React, ui });
+    function TermChip({ term, scope, store, busy, onInsert, onContext, t }) {
       const id = useId();
       const ref = useRef(null);
       const tipRef = useRef(null);
@@ -1740,7 +2149,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       }
       return h(
         "span",
-        { className: "st-chipwrap", ...dragProps(term, store, busy) },
+        { className: "st-chipwrap", ...dragProps(term, scope, store, busy) },
         h(
           "button",
           {
@@ -1764,13 +2173,13 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             onContextMenu(event) {
               event.preventDefault();
               tipRef.current?.hidePopover?.();
-              onContext(term);
+              onContext({ ...term, scope });
             },
             onKeyDown(event) {
               if (event.key === "Escape") tipRef.current?.hidePopover?.();
               if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) {
                 event.preventDefault();
-                onContext(term);
+                onContext({ ...term, scope });
               }
             }
           },
@@ -1807,6 +2216,77 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       }, []);
       return h("div", { ref, className: "st-collapsed" }, children);
     }
+    function PermissionBadge({ data, store, busy, t }) {
+      const [open, setOpen] = useState(false);
+      const current = data?.permission ?? "deny";
+      const anchor = useRef(null);
+      useEffect(() => {
+        if (!open) return;
+        const close = (event) => {
+          if (!anchor.current?.contains(event.target)) setOpen(false);
+        };
+        document.addEventListener("pointerdown", close);
+        return () => document.removeEventListener("pointerdown", close);
+      }, [open]);
+      const choose = (permission) => {
+        setOpen(false);
+        void store.mutate("setPermission", { permission });
+      };
+      return h(
+        "div",
+        { className: "st-perm", ref: anchor },
+        button(
+          h(
+            "span",
+            { className: "st-perm-inner" },
+            h("span", { className: "st-perm-dot", "data-level": current }),
+            h("span", { className: "st-perm-text" }, t(PERMISSION_LABEL2[current]))
+          ),
+          () => setOpen((value) => !value),
+          {
+            className: "st-btn st-perm-btn",
+            disabled: busy || !data,
+            title: t("permissionHint"),
+            "aria-label": `${t("permissionBadge")}: ${t(PERMISSION_LABEL2[current])}`,
+            "aria-expanded": open,
+            "aria-haspopup": "menu"
+          }
+        ),
+        open ? h(
+          "div",
+          { className: "st-perm-menu", role: "menu" },
+          ["deny", "ask", "allow"].map(
+            (level) => h(
+              "button",
+              {
+                key: level,
+                type: "button",
+                role: "menuitemradio",
+                "aria-checked": current === level,
+                className: "st-perm-option",
+                onClick: () => choose(level)
+              },
+              h("span", { className: "st-perm-dot", "data-level": level }),
+              t(PERMISSION_LABEL2[level])
+            )
+          )
+        ) : null
+      );
+    }
+    function Group({ scope, terms, query, chipFor, t }) {
+      const visible = terms.filter((term) => matches(term, query));
+      if (!visible.length) return null;
+      return h(
+        "div",
+        { className: "st-group", "data-scope": scope },
+        h("span", { className: "st-group-label" }, t(SCOPE_LABEL2[scope])),
+        h(
+          "div",
+          { className: "st-grid" },
+          visible.map((term) => chipFor(term, scope))
+        )
+      );
+    }
     function TermsDock({ sessionId, inputActions, t }) {
       const [state, store] = useTerms(sessionId);
       const [query, setQuery] = useState("");
@@ -1826,8 +2306,8 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         };
       }, [sessionId]);
       useEffect(() => {
-        highlighterRef.current?.setTerms(data?.terms ?? []);
-      }, [data?.terms]);
+        highlighterRef.current?.setTerms(data?.effective ?? []);
+      }, [data?.effective]);
       const busy = state.busy || state.loading;
       const expanded = data?.expanded ?? false;
       const searchId = useId();
@@ -1854,24 +2334,25 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           }
         }
       };
-      const chips = data?.terms.filter((term) => !expanded || matches(term, query)).map(
-        (term) => h(TermChip, {
-          key: term.id,
-          term,
-          store,
-          busy,
-          onInsert: insertion,
-          onContext: setContextTerm,
-          t
-        })
-      );
+      const chipFor = (term, scope) => h(TermChip, {
+        key: `${scope}:${term.id}`,
+        term,
+        scope,
+        store,
+        busy,
+        onInsert: insertion,
+        onContext: setContextTerm,
+        t
+      });
+      const collapsedChips = data ? (data.effective ?? []).map((term) => chipFor(term, term.scope)) : null;
       const undo = () => button(t("undo"), () => void store.mutate("restore", state.undo), { disabled: busy });
       const retry = () => button(t("retry"), () => void store.load(), { disabled: busy });
-      const collapsedContents = data ? chips : state.error ? h(
+      const collapsedContents = data ? collapsedChips : state.error ? h(
         "span",
         { className: "st-status st-error", role: "alert", title: errorText(state.error, t) },
         errorText(state.error, t)
       ) : h("span", { className: "st-status", role: "status" }, t("loading"));
+      const groups = data?.groups ?? { session: [], project: [], global: [] };
       return h(
         React.Fragment,
         null,
@@ -1891,12 +2372,15 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             h(
               "span",
               { className: "st-count", "aria-label": t("total") },
-              data ? String(data.terms.length) : "—"
+              data ? String(data.effective.length) : "—"
             ),
             expanded ? h("span", { className: "st-spacer" }) : h(CollapsedTerms, null, collapsedContents),
             !expanded && state.undo ? undo() : null,
             !expanded && !data && !busy ? retry() : null,
-            iconButton("add", t("add"), () => store.openEditor({}), { disabled: busy || !data }),
+            h(PermissionBadge, { data, store, busy, t }),
+            iconButton("add", t("add"), () => store.openEditor({ defaultScope: "session" }), {
+              disabled: busy || !data
+            }),
             iconButton("manage", t("manage"), () => setManager(true)),
             button(
               h(
@@ -1926,6 +2410,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               }
             )
           ),
+          h(ApprovalList, { approvals: data?.pendingApprovals, store, t }),
           expanded ? h(
             React.Fragment,
             null,
@@ -1938,11 +2423,17 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               value: query,
               onChange: (event) => setQuery(event.target.value)
             }),
-            h(
-              "div",
-              { className: "st-grid" },
-              chips?.length ? chips : query ? h("span", { className: "st-muted" }, t("noResults")) : null
-            )
+            ["session", "project", "global"].map(
+              (scope) => h(Group, {
+                key: scope,
+                scope,
+                terms: groups[scope] ?? [],
+                query,
+                chipFor,
+                t
+              })
+            ),
+            h("span", { className: "st-muted" }, query ? t("noResults") : null)
           ) : null,
           state.error && (expanded || data) ? h(
             "div",
@@ -1965,7 +2456,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         manager ? h(Manager, { sessionId, onClose: () => setManager(false), t }) : null,
         state.editorRequest ? h(TermEditor, {
           ...state.editorRequest,
-          key: state.editorRequest.term ? `term:${state.editorRequest.term.id}` : `new:${state.editorRequest.initialName ?? ""}`,
+          key: state.editorRequest.term ? `term:${state.editorRequest.term.scope}:${state.editorRequest.term.id}` : `new:${state.editorRequest.initialName ?? ""}`,
           sessionId,
           onClose: () => store.closeEditor(),
           t
@@ -1989,7 +2480,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               "remove",
               t("remove"),
               () => {
-                void store.mutate("delete", { id: contextTerm.id });
+                void store.mutate("delete", { scope: contextTerm.scope, id: contextTerm.id });
                 setContextTerm(null);
               },
               { disabled: busy, className: "st-btn st-danger" }
@@ -2019,20 +2510,414 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         })
       );
     }
-    function StartedTermsDock(props) {
-      const started = props.useSession(
-        (session) => Boolean(
-          session && (session.running || session.promptAttempted || session.blank === false && !session.awaitingFirstTurn)
+    return { TermsDock, SelectionActions };
+  }
+
+  // src/client/sidebar.mjs
+  var PERMISSION_LABEL3 = {
+    deny: "permissionDeny",
+    ask: "permissionAsk",
+    allow: "permissionAllow"
+  };
+  function createSidebar({ React, ui }) {
+    const { createElement: h, useEffect, useRef, useState } = React;
+    const { button, iconButton, Modal, errorText } = ui;
+    const ColorField = createColorField(React);
+    function Editor({ scope, projectId, term, revision, request, sessionId, onClose, t }) {
+      const [name, setName] = useState(term?.name ?? "");
+      const [note, setNote] = useState(term?.note ?? "");
+      const [color, setColor] = useState(term?.color ?? null);
+      const [busy, setBusy] = useState(false);
+      const [invalid, setInvalid] = useState(false);
+      const [error, setError] = useState(null);
+      const nameRef = useRef(null);
+      async function save(event) {
+        event.preventDefault();
+        const clean = name.trim();
+        if (!clean) {
+          setInvalid(true);
+          nameRef.current?.focus();
+          return;
+        }
+        setBusy(true);
+        const payload = term ? {
+          scope,
+          projectId,
+          id: term.id,
+          expectedVersion: term.version,
+          name: clean,
+          note,
+          color,
+          expectedRevision: revision
+        } : { scope, projectId, name: clean, note, color, expectedRevision: revision };
+        const result = await request(sessionId, term ? "update" : "create", payload);
+        setBusy(false);
+        if (result?.ok) onClose();
+        else setError({ code: result?.code ?? "failed" });
+      }
+      return h(
+        Modal,
+        { title: t(term ? "editTitle" : "addTitle"), onClose, closeIcon: true, t },
+        h(
+          "form",
+          { onSubmit: save },
+          h(
+            "div",
+            { className: "st-body", style: { padding: 0 } },
+            h(
+              "label",
+              { className: "st-label" },
+              t("name"),
+              h("input", {
+                ref: nameRef,
+                autoFocus: true,
+                className: "st-field",
+                value: name,
+                "aria-invalid": invalid,
+                onChange: (event) => {
+                  setName(event.target.value);
+                  setInvalid(false);
+                },
+                disabled: busy
+              })
+            ),
+            invalid ? h("p", { className: "st-error", role: "alert" }, t("required")) : null,
+            h(
+              "label",
+              { className: "st-label" },
+              t("note"),
+              h("textarea", {
+                className: "st-field",
+                value: note,
+                onChange: (event) => setNote(event.target.value),
+                disabled: busy
+              })
+            ),
+            h(ColorField, { color, onChange: setColor, preview: name.trim(), disabled: busy, t }),
+            error ? h("p", { className: "st-error", role: "alert" }, errorText(error, t)) : null,
+            h(
+              "div",
+              { className: "st-actions" },
+              button(t("cancel"), onClose, { disabled: busy }),
+              h(
+                "button",
+                { type: "submit", className: "st-btn st-primary", disabled: busy },
+                t(busy ? "busy" : "save")
+              )
+            )
+          )
         )
       );
-      return started ? h(TermsDock, { ...props, key: props.sessionId }) : null;
     }
-    return { StartedTermsDock, SelectionActions };
+    function Page({ sessionId, request, t }) {
+      const [workspaces, setWorkspaces] = useState([]);
+      const [selected, setSelected] = useState("global");
+      const [data, setData] = useState(null);
+      const [revision, setRevision] = useState(0);
+      const [loading, setLoading] = useState(true);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState(null);
+      const [query, setQuery] = useState("");
+      const [editor, setEditor] = useState(null);
+      const [pendingDelete, setPendingDelete] = useState(null);
+      const scope = selected === "global" ? "global" : "project";
+      const projectId = selected === "global" ? void 0 : selected;
+      const terms = selected === "global" ? data?.global?.terms ?? [] : data?.project?.terms ?? [];
+      const permission = selected === "global" ? null : data?.permission ?? "deny";
+      const visible = terms.filter((term) => matches(term, query));
+      async function loadList() {
+        const result = await request(sessionId, "listWorkspaces", {});
+        if (result?.ok) setWorkspaces(Array.isArray(result.workspaces) ? result.workspaces : []);
+      }
+      async function loadSelected() {
+        setLoading(true);
+        const result = selected === "global" ? await request(sessionId, "get", {}) : await request(sessionId, "getWorkspace", { projectId });
+        setLoading(false);
+        if (result?.ok) {
+          setData(result.state);
+          setRevision(
+            selected === "global" ? result.state?.global?.revision ?? 0 : result.state?.project?.revision ?? 0
+          );
+          setError(null);
+        } else setError({ code: result?.code ?? "failed" });
+      }
+      useEffect(() => {
+        void loadList();
+      }, [sessionId]);
+      useEffect(() => {
+        void loadSelected();
+      }, [selected, sessionId]);
+      useEffect(() => {
+        const timer = setInterval(() => {
+          if (document.visibilityState === "visible") {
+            void loadList();
+            void loadSelected();
+          }
+        }, 3e3);
+        return () => clearInterval(timer);
+      }, [selected, sessionId]);
+      async function refreshAll() {
+        await loadList();
+        await loadSelected();
+      }
+      async function persist(action, payload, options = {}) {
+        if (busy) return false;
+        setBusy(true);
+        const result = await request(sessionId, action, {
+          scope,
+          projectId,
+          expectedRevision: revision,
+          ...payload
+        });
+        setBusy(false);
+        if (result?.ok) {
+          await refreshAll();
+          return true;
+        }
+        setError({ code: result?.code ?? "failed" });
+        return false;
+      }
+      async function setPermission(level) {
+        if (busy || selected === "global") return;
+        setBusy(true);
+        const result = await request(sessionId, "setPermission", { projectId, permission: level });
+        setBusy(false);
+        if (result?.ok) await loadSelected();
+        else setError({ code: result?.code ?? "failed" });
+      }
+      async function confirmDelete() {
+        if (!pendingDelete) return;
+        if (pendingDelete === "clear") {
+          if (await persist("clear", {})) setPendingDelete(null);
+          return;
+        }
+        if (await persist("delete", { id: pendingDelete.id })) setPendingDelete(null);
+      }
+      async function move(term, direction) {
+        if (busy || selected === "global") return;
+        const ids = terms.map((item) => item.id);
+        const from = ids.indexOf(term.id);
+        const to = from + direction;
+        if (from < 0 || to < 0 || to >= ids.length) return;
+        ids.splice(from, 1);
+        ids.splice(to, 0, term.id);
+        await persist("reorder", { ids });
+      }
+      return h(
+        "div",
+        { className: "st-sidebar-page", "aria-busy": busy || loading },
+        h(
+          "aside",
+          { className: "st-sidebar-nav" },
+          h("h1", { className: "st-sidebar-title" }, t("sidebarTitle")),
+          h(
+            "button",
+            {
+              type: "button",
+              className: `st-sidebar-item${selected === "global" ? " st-sidebar-active" : ""}`,
+              onClick: () => setSelected("global")
+            },
+            t("sidebarGlobal")
+          ),
+          h("h2", { className: "st-sidebar-subtitle" }, t("sidebarWorkspaces")),
+          workspaces.length ? workspaces.map(
+            (workspace) => h(
+              "button",
+              {
+                key: workspace.projectId,
+                type: "button",
+                className: `st-sidebar-item${selected === workspace.projectId ? " st-sidebar-active" : ""}`,
+                onClick: () => setSelected(workspace.projectId)
+              },
+              h(
+                "span",
+                { className: "st-sidebar-item-title" },
+                workspace.title || workspace.directory
+              ),
+              h("span", { className: "st-sidebar-item-count" }, String(workspace.termCount))
+            )
+          ) : h("p", { className: "st-muted" }, t("sidebarEmptyWorkspaces"))
+        ),
+        h(
+          "main",
+          { className: "st-sidebar-main" },
+          h(
+            "div",
+            { className: "st-sidebar-head" },
+            h(
+              "div",
+              { className: "st-sidebar-head-title" },
+              h(
+                "h2",
+                null,
+                selected === "global" ? t("sidebarGlobal") : workspaces.find((workspace) => workspace.projectId === selected)?.title ?? t("projectTitle")
+              )
+            ),
+            h(
+              "div",
+              { className: "st-tools" },
+              h("input", {
+                className: "st-field",
+                type: "search",
+                value: query,
+                placeholder: t("search"),
+                onChange: (event) => setQuery(event.target.value)
+              }),
+              iconButton("add", t("add"), () => setEditor({}), { disabled: busy || loading }),
+              button(t("clear"), () => setPendingDelete("clear"), {
+                className: "st-btn st-danger",
+                disabled: busy || !terms.length
+              })
+            )
+          ),
+          selected === "global" ? null : h(
+            "div",
+            { className: "st-perm-row", role: "group", "aria-label": t("permissionBadge") },
+            h("span", { className: "st-perm-caption" }, t("permissionBadge")),
+            ["deny", "ask", "allow"].map(
+              (level) => button(t(PERMISSION_LABEL3[level]), () => void setPermission(level), {
+                className: `st-btn st-perm-choice${permission === level ? " st-perm-active" : ""}`,
+                disabled: busy || loading,
+                "aria-pressed": permission === level
+              })
+            )
+          ),
+          error ? h("p", { className: "st-error", role: "alert" }, errorText(error, t)) : null,
+          loading ? h("p", { className: "st-muted" }, t("loading")) : null,
+          h(
+            "ul",
+            { className: "st-list", "aria-label": t("terms") },
+            visible.map(
+              (term) => h(
+                "li",
+                { key: term.id, className: "st-row" },
+                h(
+                  "div",
+                  { className: "st-row-main" },
+                  h(
+                    "div",
+                    { className: "st-row-name", style: { color: term.color ?? void 0 } },
+                    term.name
+                  ),
+                  h("div", { className: "st-row-note" }, term.note || t("noNote"))
+                ),
+                h(
+                  "div",
+                  { className: "st-row-actions" },
+                  selected === "global" ? null : h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "st-btn st-icon-btn",
+                      title: t("drag"),
+                      disabled: busy,
+                      onClick: () => void move(term, -1),
+                      "aria-label": `${t("drag")} ${term.name} ↑`
+                    },
+                    "↑"
+                  ),
+                  selected === "global" ? null : h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "st-btn st-icon-btn",
+                      title: t("drag"),
+                      disabled: busy,
+                      onClick: () => void move(term, 1),
+                      "aria-label": `${t("drag")} ${term.name} ↓`
+                    },
+                    "↓"
+                  ),
+                  iconButton("edit", t("edit"), () => setEditor({ term }), { disabled: busy }),
+                  iconButton("remove", t("remove"), () => setPendingDelete({ term }), {
+                    disabled: busy,
+                    className: "st-btn st-danger"
+                  })
+                )
+              )
+            )
+          ),
+          !loading && !terms.length ? h("p", { className: "st-manager-empty" }, t("layerEmpty")) : null,
+          !loading && terms.length && !visible.length ? h("p", { className: "st-manager-empty" }, t("noResults")) : null,
+          h(
+            "p",
+            { className: "st-muted st-sidebar-hint" },
+            selected === "global" ? "" : t("sidebarSelectHint")
+          )
+        ),
+        editor ? h(Editor, {
+          scope,
+          projectId,
+          term: editor.term,
+          revision,
+          request,
+          sessionId,
+          t,
+          onClose: () => setEditor(null)
+        }) : null,
+        pendingDelete ? h(
+          Modal,
+          {
+            title: t(pendingDelete === "clear" ? "clearScopeTitle" : "deleteSelectedTitle"),
+            onClose: () => setPendingDelete(null),
+            t
+          },
+          h(
+            "p",
+            null,
+            t(pendingDelete === "clear" ? "clearScopeDetail" : "deleteSelectedDetail")
+          ),
+          pendingDelete !== "clear" && selected !== "global" ? h("p", { className: "st-approval-impact" }, t("impactProject")) : null,
+          h(
+            "div",
+            { className: "st-actions" },
+            button(t("cancel"), () => setPendingDelete(null), {
+              disabled: busy,
+              autoFocus: true
+            }),
+            button(t("confirmDelete"), confirmDelete, {
+              disabled: busy,
+              className: "st-btn st-danger"
+            })
+          )
+        ) : null
+      );
+    }
+    return function SidebarEntry({ sessionId, request, t }) {
+      if (!sessionId) return h("p", { className: "st-muted" }, t("sidebarSelectHint"));
+      return h(Page, { sessionId, request, t });
+    };
   }
 
   // src/client/plugin.mjs
   var NAMESPACE = "session-terms";
+  var PANEL_ID = "session-terms";
   function createClientPlugin({ React, resources, styles }) {
+    const h = React.createElement;
+    function localize(key) {
+      const dictionaries = resources.dictionaries;
+      const fallback = dictionaries.en ?? dictionaries[Object.keys(dictionaries)[0]] ?? {};
+      return fallback[key] ?? key;
+    }
+    function PanelIcon({ size = 16, active = false }) {
+      return h(
+        "svg",
+        {
+          width: size,
+          height: size,
+          viewBox: "0 0 16 16",
+          fill: "none",
+          stroke: "currentColor",
+          strokeWidth: active ? 1.9 : 1.5,
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+          "aria-hidden": true,
+          focusable: "false"
+        },
+        h("path", { d: "M3 2.5h10v11H3z" }),
+        h("path", { d: "M5.5 5.5h5M5.5 8h5M5.5 10.5h3" })
+      );
+    }
     return {
       inject: [
         "slots",
@@ -2041,10 +2926,12 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         "conversation",
         "sessions",
         "remote",
-        "remote.commands"
+        "remote.commands",
+        "layout"
       ],
       apply(ctx) {
-        const registry = createTermsRegistry(createTermsRequest(ctx.remote.commands));
+        const request = createTermsRequest(ctx.remote.commands);
+        const registry = createTermsRegistry(request);
         const ui = createUiPrimitives(React, resources.errorCodes);
         function useTerms(sessionId) {
           const store = registry.forSession(sessionId);
@@ -2057,7 +2944,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         }
         const TermEditor = createTermEditor({ React, useTerms, ui });
         const Manager = createManager({ React, useTerms, ui, TermEditor });
-        const { StartedTermsDock, SelectionActions } = createDock({
+        const { TermsDock, SelectionActions } = createDock({
           React,
           useTerms,
           ui,
@@ -2072,11 +2959,37 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             }
           }
         });
+        const Sidebar = createSidebar({ React, ui });
+        let translate = localize;
+        function currentSessionId() {
+          try {
+            const snapshot = ctx.sessions.list.getSnapshot();
+            for (const id of snapshot.ids ?? []) if (ctx.sessions.binding(id)) return id;
+            return (snapshot.ids ?? [])[0];
+          } catch {
+            return void 0;
+          }
+        }
+        function SidebarPage(props) {
+          const t = props?.t ?? translate;
+          const list = React.useSyncExternalStore(
+            ctx.sessions.list.subscribe,
+            ctx.sessions.list.getSnapshot,
+            ctx.sessions.list.getSnapshot
+          );
+          const sessionId = currentSessionId();
+          return h(Sidebar, { sessionId, request, t });
+        }
         ctx.effect(() => () => registry.dispose(), "session-terms: state");
         ctx.effect(
           () => ctx.locale.register(NAMESPACE, resources.dictionaries),
           "session-terms: dictionaries"
         );
+        try {
+          if (typeof ctx.locale.bind === "function") translate = ctx.locale.bind(NAMESPACE);
+        } catch {
+          translate = localize;
+        }
         ctx.effect(
           () => hideTermsCommands(ctx.uiConversation.events),
           "session-terms: command visibility"
@@ -2090,13 +3003,15 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         }, "session-terms: styles");
         ctx.effect(() => {
           const refresh = () => {
-            if (document.visibilityState === "visible") registry.refreshActive();
+            if (document.visibilityState === "visible") void registry.refreshActive();
           };
           window.addEventListener("focus", refresh);
           document.addEventListener("visibilitychange", refresh);
+          const timer = setInterval(refresh, 3e3);
           return () => {
             window.removeEventListener("focus", refresh);
             document.removeEventListener("visibilitychange", refresh);
+            clearInterval(timer);
           };
         }, "session-terms: foreground refresh");
         ctx.slots.inject(
@@ -2108,7 +3023,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               order: 30,
               locale: NAMESPACE
             },
-            StartedTermsDock
+            TermsDock
           )
         );
         ctx.slots.inject(
@@ -2123,15 +3038,39 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             SelectionActions
           )
         );
+        ctx.slots.inject(
+          "sidebar.panellist",
+          () => ctx.slots.register(
+            {
+              name: "sidebar.panellist",
+              id: PANEL_ID,
+              order: 40,
+              label: () => localize("sidebarTitle"),
+              locale: NAMESPACE
+            },
+            PanelIcon
+          )
+        );
+        ctx.slots.inject(
+          "main",
+          () => ctx.slots.register(
+            {
+              name: "main",
+              key: PANEL_ID,
+              locale: NAMESPACE
+            },
+            SidebarPage
+          )
+        );
       }
     };
   }
 
   // session-terms:session-terms:locales
-  var session_terms_locales_default = { "dictionaries": { "en": { "terms": "Terms", "add": "Add", "manage": "Manage", "expand": "Expand terms", "collapse": "Collapse terms", "search": "Search terms and notes", "name": "Term", "note": "Note", "color": "Text color", "defaultColor": "Default color", "colorPreview": "Preview", "colorPicker": "Color picker", "colorPresets": "Preset colors", "colorSaturationValue": "Saturation and value", "colorSvKeyboard": "Use Left and Right to adjust saturation, Up and Down to adjust value. Hold Shift for larger steps.", "closeColorPicker": "Close color picker", "customColor": "Custom color", "colorHue": "Hue", "colorSaturation": "Saturation", "colorValue": "Value", "colorRed": "Red", "colorGreen": "Green", "colorBlue": "Blue", "colorRedValue": "Red value", "colorGreenValue": "Green value", "colorBlueValue": "Blue value", "colorHex": "Hex", "colorHexInvalid": "Enter six hexadecimal digits, such as #2868B4.", "noNote": "No note", "managerEmpty": "You haven’t added any terms yet~", "noResults": "No matching terms", "edit": "Edit", "remove": "Delete", "multiSelect": "Select multiple", "exitMultiSelect": "Exit selection mode", "selectAll": "Select all", "deselectAll": "Deselect all", "selectTerm": "Select", "deselectTerm": "Deselect", "selected": "Selected:", "deleteSelected": "Delete selected terms", "deleteSelectedTitle": "Delete selected terms?", "deleteSelectedDetail": "The selected terms and their notes will be deleted. This cannot be undone.", "confirmDelete": "Confirm deletion", "editorConflict": "This term changed elsewhere. Your draft is kept. Load the latest content before editing again.", "editorMissing": "This term was deleted. Load the latest content to save your retained draft as a new term.", "reloadLatest": "Load latest content", "noRemainingSelection": "No selected terms remain.", "clear": "Clear term library", "clearTitle": "Clear this session’s term library?", "clearDetail": "All terms and notes will be deleted. This cannot be undone.", "cancel": "Cancel", "save": "Save", "close": "Close", "addTitle": "Add term", "editTitle": "Edit term", "manageTitle": "Session term library", "required": "Enter a term name", "duplicate": "Opened the existing term and kept its note", "deleted": "Term deleted", "undo": "Undo", "loading": "Loading terms", "retry": "Retry", "transport": "The term service is not connected", "failed": "The term operation failed", "invalid": "The term service returned invalid data", "insertFailed": "The term could not be inserted. Your draft is unchanged. Choose an insertion point and try again.", "quoteText": "Quote text", "pin": "Save as term", "selectionExpired": "The selection expired. Select the text again.", "drag": "Drag to reorder terms", "busy": "Saving", "total": "Total terms", "errors.invalid-name": "Enter a term name.", "errors.invalid-note": "The note must be text.", "errors.invalid-color": "Choose a valid color.", "errors.duplicate-name": "This name already exists. Edit the existing term.", "errors.missing-term": "This term was deleted. Refresh and try again.", "errors.conflict": "The term library changed in another window. Refresh and try again.", "errors.invalid-restore": "This term cannot be restored.", "errors.duplicate-id": "This term has already been restored.", "errors.invalid-selection": "Select one or more valid terms and try again.", "errors.invalid-order": "The term list changed. Refresh before reordering.", "errors.invalid-expanded": "The expanded state is invalid.", "errors.unknown-action": "This term operation is not supported.", "errors.invalid-session": "The session identifier is missing.", "errors.session-mismatch": "You cannot modify another session’s term library.", "errors.invalid-request": "The term request is invalid.", "errors.operation-failed": "The term operation failed. Try again." }, "zh": { "terms": "术语", "add": "新增", "manage": "管理", "expand": "展开术语", "collapse": "收起术语", "search": "搜索术语和备注", "name": "术语", "note": "备注", "color": "文字颜色", "defaultColor": "默认颜色", "colorPreview": "预览", "colorPicker": "颜色选择器", "colorPresets": "预设颜色", "colorSaturationValue": "饱和度与明度", "colorSvKeyboard": "左右方向键调整饱和度，上下方向键调整明度，按住 Shift 可加大步幅。", "closeColorPicker": "关闭颜色选择器", "customColor": "自定义颜色", "colorHue": "色相", "colorSaturation": "饱和度", "colorValue": "明度", "colorRed": "红色", "colorGreen": "绿色", "colorBlue": "蓝色", "colorRedValue": "红色数值", "colorGreenValue": "绿色数值", "colorBlueValue": "蓝色数值", "colorHex": "十六进制", "colorHexInvalid": "请输入六位十六进制颜色，例如 #2868B4。", "noNote": "暂无备注", "managerEmpty": "您还没有添加术语哦~", "noResults": "没有匹配的术语", "edit": "编辑", "remove": "删除", "multiSelect": "多选", "exitMultiSelect": "退出多选", "selectAll": "全选", "deselectAll": "取消全选", "selectTerm": "选中", "deselectTerm": "取消选中", "selected": "已选", "deleteSelected": "删除所选术语", "deleteSelectedTitle": "删除所选术语？", "deleteSelectedDetail": "所选术语及备注将被删除，此操作无法撤销。", "confirmDelete": "确认删除", "editorConflict": "该术语已在其他位置修改，草稿已保留。请载入最新内容后重新编辑。", "editorMissing": "该术语已被删除。载入最新内容后，可将保留的草稿另存为新术语。", "reloadLatest": "载入最新内容", "noRemainingSelection": "所选术语均已不存在。", "clear": "清空术语库", "clearTitle": "清空当前会话的术语库？", "clearDetail": "全部术语和备注都将被删除，此操作无法撤销。", "cancel": "取消", "save": "保存", "close": "关闭", "addTitle": "新增术语", "editTitle": "编辑术语", "manageTitle": "会话术语库", "required": "请输入术语名称", "duplicate": "已打开同名术语，原备注已保留", "deleted": "术语已删除", "undo": "撤销", "loading": "正在读取术语", "retry": "重试", "transport": "术语服务尚未连接", "failed": "术语操作失败", "invalid": "术语服务返回了无效数据", "insertFailed": "未能插入术语，草稿已保留。请重新选择插入位置后重试。", "quoteText": "引用文本", "pin": "收录为术语", "selectionExpired": "选区已失效，请重新选择文字", "drag": "拖动调整术语顺序", "busy": "正在保存", "total": "术语总数", "errors.invalid-name": "请填写术语名称。", "errors.invalid-note": "备注必须是文字。", "errors.invalid-color": "请选择有效的颜色。", "errors.duplicate-name": "该名称已存在，请编辑原词条。", "errors.missing-term": "词条已被删除，请刷新后重试。", "errors.conflict": "术语库已在其他窗口更新，请刷新后重试。", "errors.invalid-restore": "无法恢复该词条。", "errors.duplicate-id": "词条已恢复。", "errors.invalid-selection": "请选择有效的术语后重试。", "errors.invalid-order": "词条列表已变化，请刷新后重新排序。", "errors.invalid-expanded": "展开状态无效。", "errors.unknown-action": "不支持的术语操作。", "errors.invalid-session": "缺少会话标识。", "errors.session-mismatch": "不能操作其他会话的术语库。", "errors.invalid-request": "术语请求格式无效。", "errors.operation-failed": "术语操作失败，请重试。" } }, "errorCodes": ["conflict", "duplicate-id", "duplicate-name", "invalid-color", "invalid-expanded", "invalid-name", "invalid-note", "invalid-order", "invalid-request", "invalid-restore", "invalid-selection", "invalid-session", "missing-term", "operation-failed", "session-mismatch", "unknown-action"] };
+  var session_terms_locales_default = { "dictionaries": { "en": { "terms": "Terms", "add": "Add", "manage": "Manage", "expand": "Expand terms", "collapse": "Collapse terms", "search": "Search terms and notes", "name": "Term", "note": "Note", "color": "Text color", "defaultColor": "Default color", "colorPreview": "Preview", "colorPicker": "Color picker", "colorPresets": "Preset colors", "colorSaturationValue": "Saturation and value", "colorSvKeyboard": "Use Left and Right to adjust saturation, Up and Down to adjust value. Hold Shift for larger steps.", "closeColorPicker": "Close color picker", "customColor": "Custom color", "colorHue": "Hue", "colorSaturation": "Saturation", "colorValue": "Value", "colorRed": "Red", "colorGreen": "Green", "colorBlue": "Blue", "colorRedValue": "Red value", "colorGreenValue": "Green value", "colorBlueValue": "Blue value", "colorHex": "Hex", "colorHexInvalid": "Enter six hexadecimal digits, such as #2868B4.", "noNote": "No note", "managerEmpty": "You haven’t added any terms yet~", "noResults": "No matching terms", "edit": "Edit", "remove": "Delete", "multiSelect": "Select multiple", "exitMultiSelect": "Exit selection mode", "selectAll": "Select all", "deselectAll": "Deselect all", "selectTerm": "Select", "deselectTerm": "Deselect", "selected": "Selected:", "deleteSelected": "Delete selected terms", "deleteSelectedTitle": "Delete selected terms?", "deleteSelectedDetail": "The selected terms and their notes will be deleted. This cannot be undone.", "confirmDelete": "Confirm deletion", "editorConflict": "This term changed elsewhere. Your draft is kept. Load the latest content before editing again.", "editorMissing": "This term was deleted. Load the latest content to save your retained draft as a new term.", "reloadLatest": "Load latest content", "noRemainingSelection": "No selected terms remain.", "clear": "Clear term library", "clearTitle": "Clear this session’s term library?", "clearDetail": "All terms and notes will be deleted. This cannot be undone.", "cancel": "Cancel", "save": "Save", "close": "Close", "addTitle": "Add term", "editTitle": "Edit term", "manageTitle": "Session term library", "required": "Enter a term name", "duplicate": "Opened the existing term and kept its note", "deleted": "Term deleted", "undo": "Undo", "loading": "Loading terms", "retry": "Retry", "transport": "The term service is not connected", "failed": "The term operation failed", "invalid": "The term service returned invalid data", "insertFailed": "The term could not be inserted. Your draft is unchanged. Choose an insertion point and try again.", "quoteText": "Quote text", "pin": "Save as term", "selectionExpired": "The selection expired. Select the text again.", "drag": "Drag to reorder terms", "busy": "Saving", "total": "Total terms", "scopes": "Scope", "scopeAll": "All", "scopeLocked": "This session has no workspace, so project terms are unavailable.", "underlyingExists": "A term with this name exists in the project or global library. A session override will be created.", "editOriginal": "Edit the original term", "shadowed": "Overridden", "shadowedBySession": "Overridden by a session term", "shadowedByProject": "Overridden by a project term", "permissionBadge": "Agent permission", "permissionDeny": "No permission", "permissionAsk": "Ask before each change", "permissionAllow": "Full permission", "permissionHint": "Controls whether AI can write to the term library", "tabAll": "All", "tabSession": "Session", "tabProject": "Project", "tabGlobal": "Global", "clearScopeTitle": "Clear this scope?", "clearScopeDetail": "All terms and notes in this scope will be deleted. This cannot be undone.", "sidebarTitle": "Term library", "sidebarGlobal": "Global library", "sidebarWorkspaces": "Workspaces", "sidebarEmptyWorkspaces": "No workspaces yet", "sidebarSelectHint": "Choose the global library or a workspace on the left to manage terms.", "approvalTitle": "AI requests a term library change", "approvalApprove": "Approve", "approvalReject": "Reject", "approvalReason": "Reason for rejection, optional", "approvalSelectAll": "Select all", "approvalSelected": "Selected", "approvalCreate": "Create", "approvalUpdate": "Update", "approvalDelete": "Delete", "approvalMove": "Move", "approvalBefore": "Before", "approvalAfter": "After", "approvalTarget": "Target scope", "approvalWaiting": "Waiting for approval", "layerEmpty": "No terms in this scope", "projectTitle": "Project", "moveTitle": "Move to another scope", "impactProject": "Changes to the project library affect every session in this project.", "impactGlobal": "Changes to the global library affect every session.", "scopeSession": "Session", "scopeProject": "Project", "scopeGlobal": "Global", "errors.invalid-name": "Enter a term name.", "errors.invalid-note": "The note must be text.", "errors.invalid-color": "Choose a valid color.", "errors.duplicate-name": "This name already exists. Edit the existing term.", "errors.missing-term": "This term was deleted. Refresh and try again.", "errors.conflict": "The term library changed in another window. Refresh and try again.", "errors.invalid-restore": "This term cannot be restored.", "errors.duplicate-id": "This term has already been restored.", "errors.invalid-selection": "Select one or more valid terms and try again.", "errors.invalid-order": "The term list changed. Refresh before reordering.", "errors.invalid-expanded": "The expanded state is invalid.", "errors.unknown-action": "This term operation is not supported.", "errors.invalid-session": "The session identifier is missing.", "errors.session-mismatch": "You cannot modify another session’s term library.", "errors.invalid-request": "The term request is invalid.", "errors.operation-failed": "The term operation failed. Try again.", "errors.no-project": "This session has no workspace, so project terms are unavailable.", "errors.unknown-scope": "That term scope is invalid.", "errors.invalid-permission": "That permission setting is invalid.", "errors.invalid-workspace-list": "The workspace list was invalid, so cleanup was skipped.", "errors.invalid-session-list": "The session list was invalid, so cleanup was skipped.", "errors.missing-approval": "This approval request is no longer pending.", "errors.approval-cancelled": "The approval was cancelled.", "errors.invalid-move": "A term cannot move to the same scope.", "errors.unsupported-action": "This scope does not support that operation." }, "zh": { "terms": "术语", "add": "新增", "manage": "管理", "expand": "展开术语", "collapse": "收起术语", "search": "搜索术语和备注", "name": "术语", "note": "备注", "color": "文字颜色", "defaultColor": "默认颜色", "colorPreview": "预览", "colorPicker": "颜色选择器", "colorPresets": "预设颜色", "colorSaturationValue": "饱和度与明度", "colorSvKeyboard": "左右方向键调整饱和度，上下方向键调整明度，按住 Shift 可加大步幅。", "closeColorPicker": "关闭颜色选择器", "customColor": "自定义颜色", "colorHue": "色相", "colorSaturation": "饱和度", "colorValue": "明度", "colorRed": "红色", "colorGreen": "绿色", "colorBlue": "蓝色", "colorRedValue": "红色数值", "colorGreenValue": "绿色数值", "colorBlueValue": "蓝色数值", "colorHex": "十六进制", "colorHexInvalid": "请输入六位十六进制颜色，例如 #2868B4。", "noNote": "暂无备注", "managerEmpty": "您还没有添加术语哦~", "noResults": "没有匹配的术语", "edit": "编辑", "remove": "删除", "multiSelect": "多选", "exitMultiSelect": "退出多选", "selectAll": "全选", "deselectAll": "取消全选", "selectTerm": "选中", "deselectTerm": "取消选中", "selected": "已选", "deleteSelected": "删除所选术语", "deleteSelectedTitle": "删除所选术语？", "deleteSelectedDetail": "所选术语及备注将被删除，此操作无法撤销。", "confirmDelete": "确认删除", "editorConflict": "该术语已在其他位置修改，草稿已保留。请载入最新内容后重新编辑。", "editorMissing": "该术语已被删除。载入最新内容后，可将保留的草稿另存为新术语。", "reloadLatest": "载入最新内容", "noRemainingSelection": "所选术语均已不存在。", "clear": "清空术语库", "clearTitle": "清空当前会话的术语库？", "clearDetail": "全部术语和备注都将被删除，此操作无法撤销。", "cancel": "取消", "save": "保存", "close": "关闭", "addTitle": "新增术语", "editTitle": "编辑术语", "manageTitle": "会话术语库", "required": "请输入术语名称", "duplicate": "已打开同名术语，原备注已保留", "deleted": "术语已删除", "undo": "撤销", "loading": "正在读取术语", "retry": "重试", "transport": "术语服务尚未连接", "failed": "术语操作失败", "invalid": "术语服务返回了无效数据", "insertFailed": "未能插入术语，草稿已保留。请重新选择插入位置后重试。", "quoteText": "引用文本", "pin": "收录为术语", "selectionExpired": "选区已失效，请重新选择文字", "drag": "拖动调整术语顺序", "busy": "正在保存", "total": "术语总数", "scopes": "作用域", "scopeAll": "全部", "scopeLocked": "当前会话没有工作区，无法使用项目级术语。", "underlyingExists": "项目级或全局级已有同名术语，将新建会话级覆盖词条。", "editOriginal": "编辑原词条", "shadowed": "已被覆盖", "shadowedBySession": "被会话级词条覆盖", "shadowedByProject": "被项目级词条覆盖", "permissionBadge": "Agent 权限", "permissionDeny": "不给权限", "permissionAsk": "每次修改需审批", "permissionAllow": "完全权限", "permissionHint": "控制 AI 能否写入术语库", "tabAll": "全部", "tabSession": "会话", "tabProject": "项目", "tabGlobal": "全局", "clearScopeTitle": "清空本层术语？", "clearScopeDetail": "该层的全部术语和备注都将被删除，此操作无法撤销。", "sidebarTitle": "术语库", "sidebarGlobal": "全局术语库", "sidebarWorkspaces": "工作区", "sidebarEmptyWorkspaces": "尚无工作区", "sidebarSelectHint": "选择左侧的全局或工作区来管理术语。", "approvalTitle": "AI 请求修改术语库", "approvalApprove": "同意", "approvalReject": "拒绝", "approvalReason": "拒绝理由，可留空", "approvalSelectAll": "全选", "approvalSelected": "已选", "approvalCreate": "新增", "approvalUpdate": "修改", "approvalDelete": "删除", "approvalMove": "迁移", "approvalBefore": "修改前", "approvalAfter": "修改后", "approvalTarget": "目标层级", "approvalWaiting": "等待审批", "layerEmpty": "该层暂无术语", "projectTitle": "项目", "moveTitle": "迁移到其他层级", "impactProject": "项目术语库变更将对本项目所有会话生效。", "impactGlobal": "全局术语库变更将对所有会话生效。", "scopeSession": "会话", "scopeProject": "项目", "scopeGlobal": "全局", "errors.invalid-name": "请填写术语名称。", "errors.invalid-note": "备注必须是文字。", "errors.invalid-color": "请选择有效的颜色。", "errors.duplicate-name": "该名称已存在，请编辑原词条。", "errors.missing-term": "词条已被删除，请刷新后重试。", "errors.conflict": "术语库已在其他窗口更新，请刷新后重试。", "errors.invalid-restore": "无法恢复该词条。", "errors.duplicate-id": "词条已恢复。", "errors.invalid-selection": "请选择有效的术语后重试。", "errors.invalid-order": "词条列表已变化，请刷新后重新排序。", "errors.invalid-expanded": "展开状态无效。", "errors.unknown-action": "不支持的术语操作。", "errors.invalid-session": "缺少会话标识。", "errors.session-mismatch": "不能操作其他会话的术语库。", "errors.invalid-request": "术语请求格式无效。", "errors.operation-failed": "术语操作失败，请重试。", "errors.no-project": "当前会话没有工作区，无法使用项目级术语。", "errors.unknown-scope": "术语作用域无效。", "errors.invalid-permission": "权限设置无效。", "errors.invalid-workspace-list": "工作区列表无效，已跳过清理。", "errors.invalid-session-list": "会话列表无效，已跳过清理。", "errors.missing-approval": "该审批请求已失效。", "errors.approval-cancelled": "审批已取消。", "errors.invalid-move": "不能迁移到原层级。", "errors.unsupported-action": "该层不支持这个操作。" } }, "errorCodes": ["approval-cancelled", "conflict", "duplicate-id", "duplicate-name", "invalid-color", "invalid-expanded", "invalid-move", "invalid-name", "invalid-note", "invalid-order", "invalid-permission", "invalid-request", "invalid-restore", "invalid-selection", "invalid-session", "invalid-session-list", "invalid-workspace-list", "missing-approval", "missing-term", "no-project", "operation-failed", "session-mismatch", "unknown-action", "unknown-scope", "unsupported-action"] };
 
   // src/client/styles.css
-  var styles_default = ".st-root,\n.st-dialog,\n.st-tip,\n.st-pin {\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-root *,\n.st-dialog * {\n  box-sizing: border-box;\n}\n\n.st-root {\n  box-sizing: border-box;\n  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));\n  max-width: var(--dsh-composer-card-max-width, 748px);\n  margin: 0 auto;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 4px 8px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  overflow: hidden;\n}\n\n.st-root[data-expanded='true'] {\n  max-height: min(20vh, 160px);\n}\n\n.st-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex-shrink: 0;\n}\n\n.st-title {\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.st-count {\n  font-variant-numeric: tabular-nums;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-spacer {\n  flex: 1;\n}\n\n.st-collapsed {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  gap: 5px;\n  overflow-x: auto;\n  overflow-y: hidden;\n  white-space: nowrap;\n  max-height: 28px;\n  scrollbar-width: none;\n}\n\n.st-collapsed::-webkit-scrollbar {\n  display: none;\n}\n\n.st-grid {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-content: flex-start;\n  min-height: 0;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-root[data-expanded='true'] .st-grid {\n  flex: 1;\n}\n\n.st-chipwrap {\n  display: inline-flex;\n  flex-shrink: 0;\n  max-width: 100%;\n}\n\n.st-btn,\n.st-chip {\n  font: inherit;\n  color: inherit;\n  border: 1px solid transparent;\n  background: transparent;\n  cursor: pointer;\n  border-radius: 6px;\n  min-height: 28px;\n  padding: 3px 8px;\n  white-space: nowrap;\n}\n\n.st-btn:hover,\n.st-chip:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-chip {\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  background: var(--dsw-alias-bg-layer-2);\n  border-color: var(--dsw-alias-border-l2);\n}\n\n.st-btn:disabled,\n.st-chip:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-btn:focus-visible,\n.st-chip:focus-visible,\n.st-field:focus-visible,\n.st-tip:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-primary {\n  background: var(--dsw-alias-state-business-primary);\n  color: var(--dsw-alias-label-primary-foreground);\n}\n\n.st-primary:hover {\n  filter: brightness(0.95);\n  background: var(--dsw-alias-state-business-primary);\n}\n\n.st-danger {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-field {\n  font: inherit;\n  line-height: 1.5;\n  min-width: 0;\n  width: 100%;\n  padding: 7px 9px;\n  color: inherit;\n  background: var(--dsw-alias-bg-base);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 7px;\n}\n\n.st-search {\n  padding: 3px 8px;\n  flex-shrink: 0;\n}\n\n.st-muted {\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-status {\n  margin: 0;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  flex: 1;\n}\n\n.st-error {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-sr {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n.st-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  width: min(600px, calc(100vw - 40px));\n  height: fit-content;\n  max-height: calc(100dvh - 40px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  z-index: 100;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  opacity: 1;\n  backdrop-filter: none;\n}\n\n.st-dialog::backdrop {\n  background: transparent;\n  backdrop-filter: none;\n}\n\n.st-dialog-head {\n  position: sticky;\n  top: 0;\n  background: var(--dsw-alias-bg-layer-1);\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 14px 18px;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  z-index: 1;\n}\n\n.st-dialog h2 {\n  margin: 0;\n  font-size: 16px;\n  font-weight: 600;\n  flex: 1;\n}\n\n.st-body {\n  padding: 16px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.st-label {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  font-weight: 500;\n}\n\n.st-label textarea {\n  resize: vertical;\n  min-height: 130px;\n  white-space: pre-wrap;\n}\n\n.st-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tools {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n\n.st-tools .st-field {\n  flex: 1;\n  min-width: 150px;\n}\n\n.st-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  max-height: 45vh;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  padding: 10px 0;\n}\n\n.st-row-main {\n  flex: 1;\n  min-width: 0;\n}\n\n.st-row-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-row-note {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  max-height: 4.5em;\n  overflow: hidden;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row-actions {\n  display: flex;\n  gap: 2px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n\n.st-tip {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(360px, calc(100vw - 24px));\n  max-height: min(240px, 40vh);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 10px 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n}\n\n.st-tip:not(:popover-open) {\n  display: none;\n}\n\n.st-notice {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.st-pin {\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  padding: 4px;\n}\n\n.st-pin .st-btn {\n  min-height: 32px;\n}\n\n@media (pointer: coarse) {\n  .st-btn,\n  .st-chip {\n    min-height: 44px;\n  }\n\n  .st-collapsed {\n    max-height: 44px;\n  }\n\n  .st-field {\n    font-size: 16px;\n  }\n\n  .st-root[data-expanded='true'] {\n    gap: 2px;\n    padding-block: 2px;\n  }\n\n  .st-root[data-expanded='true'] .st-head .st-btn {\n    min-height: 28px;\n  }\n\n  .st-root[data-expanded='true'] .st-search {\n    padding-block: 2px;\n  }\n}\n\n@media (max-width: 480px) {\n  .st-row {\n    align-items: flex-start;\n    flex-wrap: wrap;\n  }\n\n  .st-row-actions {\n    width: 100%;\n    justify-content: flex-start;\n  }\n\n  .st-dialog-head,\n  .st-body {\n    padding: 12px;\n  }\n\n  .st-head {\n    gap: 2px;\n  }\n\n  .st-head .st-btn {\n    padding-inline: 5px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .st-root *,\n  .st-dialog * {\n    scroll-behavior: auto;\n  }\n}\n\n.st-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  min-width: 28px;\n  padding: 0;\n  flex-shrink: 0;\n}\n\n.st-icon-btn svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-selection-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  white-space: nowrap;\n  padding: 3px;\n  background: var(--dsw-alias-button-floating-fill);\n  border-radius: 999px;\n  box-shadow: var(--dsw-elevation-panel);\n  color: var(--dsw-alias-label-primary);\n  font: var(--dsw-font-xs-13);\n}\n\n.st-selection-actions .st-btn {\n  border-radius: 999px;\n  padding: 5px 10px;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible),\n.st-chip:hover,\n.st-chip:focus:not(:focus-visible) {\n  outline: none;\n  box-shadow: none;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible) {\n  border-color: transparent;\n}\n\n.st-dialog-wide {\n  width: min(860px, calc(100vw - 40px));\n  height: min(640px, calc(100dvh - 40px));\n  box-sizing: border-box;\n  overflow: hidden;\n}\n\n.st-dialog-wide:popover-open {\n  display: flex;\n  flex-direction: column;\n}\n\n.st-dialog-wide > .st-dialog-head {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide > .st-body {\n  flex: 1;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n}\n\n.st-dialog-wide .st-tools {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide .st-list {\n  flex: 1;\n  min-height: 0;\n  max-height: none;\n  overflow: auto;\n  margin: 0;\n}\n\n.st-dialog-wide .st-list:empty {\n  display: none;\n}\n\n.st-manager-empty {\n  flex: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  margin: 0;\n  text-align: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.55;\n}\n\n.st-drag-handle {\n  cursor: grab;\n  flex: 0 0 28px;\n  padding: 4px;\n  color: var(--dsw-alias-label-secondary);\n  align-self: center;\n}\n\n.st-drag-handle:active {\n  cursor: grabbing;\n}\n\n.st-drag-handle svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-dialog-wide::backdrop {\n  background: rgb(0 0 0 / 32%);\n}\n\n.st-icon-btn[aria-pressed='true'] {\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-state-business-primary);\n}\n\n.st-selection-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-shrink: 0;\n  margin-top: auto;\n  padding-top: 8px;\n  border-top: 1px solid var(--dsw-alias-border-l2);\n}\n\n.st-selection-count {\n  margin-right: auto;\n  color: var(--dsw-alias-label-secondary);\n  font-variant-numeric: tabular-nums;\n}\n\n.st-select-control {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  align-self: center;\n  cursor: pointer;\n}\n\n.st-select-checkbox {\n  appearance: none;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  border: 1.5px solid var(--dsw-alias-label-secondary);\n  border-radius: 50%;\n  background: transparent;\n  cursor: pointer;\n}\n\n.st-select-checkbox:checked {\n  background: var(--dsw-alias-state-business-primary);\n  border-color: var(--dsw-alias-state-business-primary);\n}\n\n.st-select-checkbox:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-select-checkbox:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-select-control svg {\n  position: absolute;\n  pointer-events: none;\n  color: var(--dsw-alias-label-primary-foreground);\n  visibility: hidden;\n}\n\n.st-select-checkbox:checked + svg {\n  visibility: visible;\n}\n\n.st-color-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 10px;\n  margin-top: 14px;\n}\n\n.st-color-label {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-color-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 30px;\n  padding: 4px 6px;\n  color: inherit;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 5px;\n  background: var(--dsw-alias-bg-layer-2, Canvas);\n  cursor: pointer;\n}\n\n.st-color-button:hover:not(:disabled),\n.st-color-button[aria-expanded='true'] {\n  border-color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-button:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-color-swatch {\n  display: block;\n  width: 30px;\n  height: 18px;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n}\n\n.st-color-chevron {\n  font-size: 11px;\n}\n\n.st-color-button:focus-visible,\n.st-color-range:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-color-default[aria-pressed='true'] {\n  border-color: var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-preview {\n  flex: 1 1 100px;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n\n.st-color-popover {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(280px, calc(100vw - 24px));\n  max-height: calc(100dvh - 24px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 10px 12px;\n  color: var(--dsw-alias-label-primary, CanvasText);\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 7px;\n  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);\n  font: inherit;\n}\n\n.st-color-popover:not(:popover-open) {\n  display: none;\n}\n\n.st-color-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.st-color-picker-head strong {\n  font-weight: 600;\n}\n\n.st-color-close {\n  min-height: 24px;\n  min-width: 24px;\n  padding: 0 4px;\n  font-size: 20px;\n  line-height: 1;\n}\n\n.st-color-sv {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 1;\n  flex-shrink: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  background-image:\n    linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);\n  touch-action: none;\n  user-select: none;\n  cursor: crosshair;\n}\n\n.st-color-sv-cursor {\n  position: absolute;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 50%;\n  box-shadow: 0 0 0 1px #000;\n  transform: translate(-50%, -50%);\n  pointer-events: none;\n}\n\n.st-color-hue-label,\n.st-color-hex-label {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-range {\n  appearance: none;\n  min-width: 0;\n  width: 100%;\n  height: 12px;\n  margin: 4px 0;\n  border: 1px solid rgb(128 128 128 / 65%);\n  border-radius: 2px;\n  cursor: pointer;\n  flex: 1;\n}\n\n.st-color-hue {\n  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);\n}\n\n.st-color-range::-webkit-slider-thumb {\n  appearance: none;\n  width: 9px;\n  height: 18px;\n  background: #fff;\n  border: 1px solid #222;\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-range::-moz-range-thumb {\n  width: 7px;\n  height: 16px;\n  background: #fff;\n  border: 1px solid #222;\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-preset-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.st-color-preset {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 100%;\n  aspect-ratio: 1;\n  padding: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 3px;\n  cursor: pointer;\n}\n\n.st-color-preset[aria-pressed='true'] {\n  box-shadow: 0 0 0 2px var(--dsw-alias-border-l1);\n}\n\n.st-color-preset:focus-visible,\n.st-color-custom:focus-visible,\n.st-color-sv:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-color-custom {\n  align-self: flex-start;\n  padding: 2px 0;\n  border: 0;\n  border-radius: 2px;\n  color: var(--dsw-alias-label-secondary);\n  background: transparent;\n  font: inherit;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.st-color-custom:hover {\n  text-decoration: underline;\n}\n\n.st-color-channels {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-color-channel {\n  display: grid;\n  grid-template-columns: 12px minmax(0, 1fr) 60px;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-number {\n  width: 60px;\n  padding: 2px 4px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex {\n  flex: 1;\n  padding: 3px 6px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex[aria-invalid='true'] {\n  border-color: var(--dsw-alias-state-error-primary);\n}\n\n.st-color-hex-error {\n  margin: 0;\n  font-size: 12px;\n  color: var(--dsw-alias-state-error-primary);\n}\n\n@media (pointer: coarse) {\n  .st-color-palette {\n    width: min(320px, calc(100vw - 24px));\n  }\n\n  .st-color-button,\n  .st-color-close,\n  .st-color-custom {\n    min-height: 44px;\n    min-width: 44px;\n  }\n\n  .st-color-range {\n    height: 20px;\n    margin-block: 12px;\n  }\n\n  .st-color-number,\n  .st-color-hex {\n    min-height: 36px;\n    font-size: 16px;\n  }\n}\n";
+  var styles_default = ".st-root,\n.st-dialog,\n.st-tip,\n.st-pin {\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-root *,\n.st-dialog * {\n  box-sizing: border-box;\n}\n\n.st-root {\n  box-sizing: border-box;\n  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));\n  max-width: var(--dsh-composer-card-max-width, 748px);\n  margin: 0 auto;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 4px 8px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  overflow: hidden;\n}\n\n.st-root[data-expanded='true'] {\n  max-height: min(20vh, 160px);\n}\n\n.st-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex-shrink: 0;\n}\n\n.st-title {\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.st-count {\n  font-variant-numeric: tabular-nums;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-spacer {\n  flex: 1;\n}\n\n.st-collapsed {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  gap: 5px;\n  overflow-x: auto;\n  overflow-y: hidden;\n  white-space: nowrap;\n  max-height: 28px;\n  scrollbar-width: none;\n}\n\n.st-collapsed::-webkit-scrollbar {\n  display: none;\n}\n\n.st-grid {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-content: flex-start;\n  min-height: 0;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-root[data-expanded='true'] .st-grid {\n  flex: 1;\n}\n\n.st-chipwrap {\n  display: inline-flex;\n  flex-shrink: 0;\n  max-width: 100%;\n}\n\n.st-btn,\n.st-chip {\n  font: inherit;\n  color: inherit;\n  border: 1px solid transparent;\n  background: transparent;\n  cursor: pointer;\n  border-radius: 6px;\n  min-height: 28px;\n  padding: 3px 8px;\n  white-space: nowrap;\n}\n\n.st-btn:hover,\n.st-chip:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-chip {\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  background: var(--dsw-alias-bg-layer-2);\n  border-color: var(--dsw-alias-border-l2);\n}\n\n.st-btn:disabled,\n.st-chip:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-btn:focus-visible,\n.st-chip:focus-visible,\n.st-field:focus-visible,\n.st-tip:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-primary {\n  background: var(--dsw-alias-state-business-primary);\n  color: var(--dsw-alias-label-primary-foreground);\n}\n\n.st-primary:hover {\n  filter: brightness(0.95);\n  background: var(--dsw-alias-state-business-primary);\n}\n\n.st-danger {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-field {\n  font: inherit;\n  line-height: 1.5;\n  min-width: 0;\n  width: 100%;\n  padding: 7px 9px;\n  color: inherit;\n  background: var(--dsw-alias-bg-base);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 7px;\n}\n\n.st-search {\n  padding: 3px 8px;\n  flex-shrink: 0;\n}\n\n.st-muted {\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-status {\n  margin: 0;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  flex: 1;\n}\n\n.st-error {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-sr {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n.st-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  width: min(600px, calc(100vw - 40px));\n  height: fit-content;\n  max-height: calc(100dvh - 40px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  z-index: 100;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  opacity: 1;\n  backdrop-filter: none;\n}\n\n.st-dialog::backdrop {\n  background: transparent;\n  backdrop-filter: none;\n}\n\n.st-dialog-head {\n  position: sticky;\n  top: 0;\n  background: var(--dsw-alias-bg-layer-1);\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 14px 18px;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  z-index: 1;\n}\n\n.st-dialog h2 {\n  margin: 0;\n  font-size: 16px;\n  font-weight: 600;\n  flex: 1;\n}\n\n.st-body {\n  padding: 16px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.st-label {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  font-weight: 500;\n}\n\n.st-label textarea {\n  resize: vertical;\n  min-height: 130px;\n  white-space: pre-wrap;\n}\n\n.st-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tools {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n\n.st-tools .st-field {\n  flex: 1;\n  min-width: 150px;\n}\n\n.st-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  max-height: 45vh;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  padding: 10px 0;\n}\n\n.st-row-main {\n  flex: 1;\n  min-width: 0;\n}\n\n.st-row-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-row-note {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  max-height: 4.5em;\n  overflow: hidden;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row-actions {\n  display: flex;\n  gap: 2px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n\n.st-tip {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(360px, calc(100vw - 24px));\n  max-height: min(240px, 40vh);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 10px 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n}\n\n.st-tip:not(:popover-open) {\n  display: none;\n}\n\n.st-notice {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.st-pin {\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  padding: 4px;\n}\n\n.st-pin .st-btn {\n  min-height: 32px;\n}\n\n@media (pointer: coarse) {\n  .st-btn,\n  .st-chip {\n    min-height: 44px;\n  }\n\n  .st-collapsed {\n    max-height: 44px;\n  }\n\n  .st-field {\n    font-size: 16px;\n  }\n\n  .st-root[data-expanded='true'] {\n    gap: 2px;\n    padding-block: 2px;\n  }\n\n  .st-root[data-expanded='true'] .st-head .st-btn {\n    min-height: 28px;\n  }\n\n  .st-root[data-expanded='true'] .st-search {\n    padding-block: 2px;\n  }\n}\n\n@media (max-width: 480px) {\n  .st-row {\n    align-items: flex-start;\n    flex-wrap: wrap;\n  }\n\n  .st-row-actions {\n    width: 100%;\n    justify-content: flex-start;\n  }\n\n  .st-dialog-head,\n  .st-body {\n    padding: 12px;\n  }\n\n  .st-head {\n    gap: 2px;\n  }\n\n  .st-head .st-btn {\n    padding-inline: 5px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .st-root *,\n  .st-dialog * {\n    scroll-behavior: auto;\n  }\n}\n\n.st-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  min-width: 28px;\n  padding: 0;\n  flex-shrink: 0;\n}\n\n.st-icon-btn svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-selection-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  white-space: nowrap;\n  padding: 3px;\n  background: var(--dsw-alias-button-floating-fill);\n  border-radius: 999px;\n  box-shadow: var(--dsw-elevation-panel);\n  color: var(--dsw-alias-label-primary);\n  font: var(--dsw-font-xs-13);\n}\n\n.st-selection-actions .st-btn {\n  border-radius: 999px;\n  padding: 5px 10px;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible),\n.st-chip:hover,\n.st-chip:focus:not(:focus-visible) {\n  outline: none;\n  box-shadow: none;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible) {\n  border-color: transparent;\n}\n\n.st-dialog-wide {\n  width: min(860px, calc(100vw - 40px));\n  height: min(640px, calc(100dvh - 40px));\n  box-sizing: border-box;\n  overflow: hidden;\n}\n\n.st-dialog-wide:popover-open {\n  display: flex;\n  flex-direction: column;\n}\n\n.st-dialog-wide > .st-dialog-head {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide > .st-body {\n  flex: 1;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n}\n\n.st-dialog-wide .st-tools {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide .st-list {\n  flex: 1;\n  min-height: 0;\n  max-height: none;\n  overflow: auto;\n  margin: 0;\n}\n\n.st-dialog-wide .st-list:empty {\n  display: none;\n}\n\n.st-manager-empty {\n  flex: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  margin: 0;\n  text-align: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.55;\n}\n\n.st-drag-handle {\n  cursor: grab;\n  flex: 0 0 28px;\n  padding: 4px;\n  color: var(--dsw-alias-label-secondary);\n  align-self: center;\n}\n\n.st-drag-handle:active {\n  cursor: grabbing;\n}\n\n.st-drag-handle svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-dialog-wide::backdrop {\n  background: rgb(0 0 0 / 32%);\n}\n\n.st-icon-btn[aria-pressed='true'] {\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-state-business-primary);\n}\n\n.st-selection-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-shrink: 0;\n  margin-top: auto;\n  padding-top: 8px;\n  border-top: 1px solid var(--dsw-alias-border-l2);\n}\n\n.st-selection-count {\n  margin-right: auto;\n  color: var(--dsw-alias-label-secondary);\n  font-variant-numeric: tabular-nums;\n}\n\n.st-select-control {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  align-self: center;\n  cursor: pointer;\n}\n\n.st-select-checkbox {\n  appearance: none;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  border: 1.5px solid var(--dsw-alias-label-secondary);\n  border-radius: 50%;\n  background: transparent;\n  cursor: pointer;\n}\n\n.st-select-checkbox:checked {\n  background: var(--dsw-alias-state-business-primary);\n  border-color: var(--dsw-alias-state-business-primary);\n}\n\n.st-select-checkbox:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-select-checkbox:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-select-control svg {\n  position: absolute;\n  pointer-events: none;\n  color: var(--dsw-alias-label-primary-foreground);\n  visibility: hidden;\n}\n\n.st-select-checkbox:checked + svg {\n  visibility: visible;\n}\n\n.st-color-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 10px;\n  margin-top: 14px;\n}\n\n.st-color-label {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-color-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 30px;\n  padding: 4px 6px;\n  color: inherit;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 5px;\n  background: var(--dsw-alias-bg-layer-2, Canvas);\n  cursor: pointer;\n}\n\n.st-color-button:hover:not(:disabled),\n.st-color-button[aria-expanded='true'] {\n  border-color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-button:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-color-swatch {\n  display: block;\n  width: 30px;\n  height: 18px;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n}\n\n.st-color-chevron {\n  font-size: 11px;\n}\n\n.st-color-button:focus-visible,\n.st-color-range:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-color-default[aria-pressed='true'] {\n  border-color: var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-preview {\n  flex: 1 1 100px;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n\n.st-color-popover {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(280px, calc(100vw - 24px));\n  max-height: calc(100dvh - 24px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 10px 12px;\n  color: var(--dsw-alias-label-primary, CanvasText);\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 7px;\n  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);\n  font: inherit;\n}\n\n.st-color-popover:not(:popover-open) {\n  display: none;\n}\n\n.st-color-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.st-color-picker-head strong {\n  font-weight: 600;\n}\n\n.st-color-close {\n  min-height: 24px;\n  min-width: 24px;\n  padding: 0 4px;\n  font-size: 20px;\n  line-height: 1;\n}\n\n.st-color-sv {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 1;\n  flex-shrink: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  background-image:\n    linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);\n  touch-action: none;\n  user-select: none;\n  cursor: crosshair;\n}\n\n.st-color-sv-cursor {\n  position: absolute;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 50%;\n  box-shadow: 0 0 0 1px #000;\n  transform: translate(-50%, -50%);\n  pointer-events: none;\n}\n\n.st-color-hue-label,\n.st-color-hex-label {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-range {\n  appearance: none;\n  min-width: 0;\n  width: 100%;\n  height: 12px;\n  margin: 4px 0;\n  border: 1px solid rgb(128 128 128 / 65%);\n  border-radius: 2px;\n  cursor: pointer;\n  flex: 1;\n}\n\n.st-color-hue {\n  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);\n}\n\n.st-color-range::-webkit-slider-thumb {\n  appearance: none;\n  width: 9px;\n  height: 18px;\n  background: #fff;\n  border: 1px solid #222;\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-range::-moz-range-thumb {\n  width: 7px;\n  height: 16px;\n  background: #fff;\n  border: 1px solid #222;\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-preset-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.st-color-preset {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 100%;\n  aspect-ratio: 1;\n  padding: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 3px;\n  cursor: pointer;\n}\n\n.st-color-preset[aria-pressed='true'] {\n  box-shadow: 0 0 0 2px var(--dsw-alias-border-l1);\n}\n\n.st-color-preset:focus-visible,\n.st-color-custom:focus-visible,\n.st-color-sv:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-color-custom {\n  align-self: flex-start;\n  padding: 2px 0;\n  border: 0;\n  border-radius: 2px;\n  color: var(--dsw-alias-label-secondary);\n  background: transparent;\n  font: inherit;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.st-color-custom:hover {\n  text-decoration: underline;\n}\n\n.st-color-channels {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-color-channel {\n  display: grid;\n  grid-template-columns: 12px minmax(0, 1fr) 60px;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-number {\n  width: 60px;\n  padding: 2px 4px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex {\n  flex: 1;\n  padding: 3px 6px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex[aria-invalid='true'] {\n  border-color: var(--dsw-alias-state-error-primary);\n}\n\n.st-color-hex-error {\n  margin: 0;\n  font-size: 12px;\n  color: var(--dsw-alias-state-error-primary);\n}\n\n/* Three-level scopes: grouped dock rows, permission badge, approval cards. */\n.st-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  margin-bottom: 4px;\n}\n\n.st-group-label {\n  font-size: 11px;\n  line-height: 1.4;\n  text-align: left;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.62;\n  padding-inline-start: 2px;\n}\n\n.st-perm {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.st-perm-btn {\n  gap: 5px;\n  padding-inline: 6px;\n  white-space: nowrap;\n}\n\n.st-perm-inner {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.st-perm-dot {\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  flex: none;\n  background: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-dot[data-level='deny'] {\n  background: var(--dsw-alias-state-error-primary, #c23b3b);\n}\n\n.st-perm-dot[data-level='ask'] {\n  background: var(--dsw-alias-state-warning-primary, #c08a1e);\n}\n\n.st-perm-dot[data-level='allow'] {\n  background: var(--dsw-alias-state-success-primary, #2f8f4e);\n}\n\n.st-perm-text {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-menu {\n  position: absolute;\n  top: calc(100% + 4px);\n  right: 0;\n  z-index: 30;\n  min-width: 180px;\n  padding: 4px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);\n}\n\n.st-perm-option {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-perm-option:hover,\n.st-perm-option:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-perm-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 8px;\n}\n\n.st-perm-caption {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-choice {\n  font-size: 12px;\n}\n\n.st-perm-active {\n  outline: 1px solid var(--dsw-alias-label-primary);\n  outline-offset: -1px;\n}\n\n.st-tabs {\n  display: flex;\n  gap: 4px;\n  margin-bottom: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tab {\n  padding: 4px 10px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  cursor: pointer;\n}\n\n.st-tab-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-tab:disabled {\n  opacity: 0.5;\n  cursor: not-allowed;\n}\n\n.st-row-scope {\n  margin-inline-start: 6px;\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-shadowed {\n  margin-inline-start: 6px;\n  padding: 0 6px;\n  border-radius: 8px;\n  font-size: 11px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row[data-shadowed='true'] .st-row-main {\n  opacity: 0.72;\n}\n\n.st-approvals {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-approval {\n  padding: 8px;\n  border: 1px solid var(--dsw-alias-state-warning-primary, #c08a1e);\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n\n.st-approval-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-approval-title {\n  font-weight: 600;\n}\n\n.st-approval-action,\n.st-approval-scope {\n  font-size: 12px;\n  padding: 0 6px;\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-approval-impact {\n  margin: 6px 0;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-items {\n  list-style: none;\n  margin: 6px 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.st-approval-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.st-approval-diff {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n  margin: 6px 0;\n}\n\n.st-approval-side {\n  padding: 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  min-width: 0;\n}\n\n.st-approval-caption {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-approval-reason {\n  margin: 6px 0;\n}\n\n/* Left-nav management page. */\n.st-sidebar-page {\n  display: grid;\n  grid-template-columns: 220px minmax(0, 1fr);\n  gap: 16px;\n  height: 100%;\n  min-height: 0;\n  padding: 16px;\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-sidebar-page * {\n  box-sizing: border-box;\n}\n\n.st-sidebar-nav {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  min-height: 0;\n}\n\n.st-sidebar-title {\n  margin: 0 0 8px;\n  font-size: 16px;\n}\n\n.st-sidebar-subtitle {\n  margin: 12px 0 4px;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-sidebar-item:hover,\n.st-sidebar-item:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-sidebar-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-sidebar-item-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.st-sidebar-item-count {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-main {\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  min-width: 0;\n  overflow-y: auto;\n}\n\n.st-sidebar-head {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.st-sidebar-head-title h2 {\n  margin: 0;\n  font-size: 16px;\n}\n\n.st-sidebar-hint {\n  margin-top: auto;\n}\n\n.st-select {\n  appearance: auto;\n}\n\n@media (max-width: 720px) {\n  .st-sidebar-page {\n    grid-template-columns: 1fr;\n    height: auto;\n  }\n\n  .st-approval-diff {\n    grid-template-columns: 1fr;\n  }\n}\n\n@media (pointer: coarse) {\n  .st-color-palette {\n    width: min(320px, calc(100vw - 24px));\n  }\n\n  .st-color-button,\n  .st-color-close,\n  .st-color-custom {\n    min-height: 44px;\n    min-width: 44px;\n  }\n\n  .st-color-range {\n    height: 20px;\n    margin-block: 12px;\n  }\n\n  .st-color-number,\n  .st-color-hex {\n    min-height: 36px;\n    font-size: 16px;\n  }\n}\n";
 
   // src/client.js
   window.__ModuleLoader__.load({

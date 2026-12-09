@@ -141,11 +141,18 @@ export const z = {
     try { for (const entry of value) item.parse(entry); return true; } catch { return false; }
   }),
   enum: values => schema(value => values.includes(value)),
-  object: fields => schema(value => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    if (Object.keys(value).some(key => !(key in fields))) return false;
-    try { for (const key of Object.keys(fields)) fields[key].parse(value[key]); return true; } catch { return false; }
-  }),
+  object: fields => {
+    const make = all => {
+      const built = schema(value => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+        if (Object.keys(value).some(key => !(key in all))) return false;
+        try { for (const key of Object.keys(all)) all[key].parse(value[key]); return true; } catch { return false; }
+      });
+      built.extend = extra => make({ ...all, ...extra });
+      return built;
+    };
+    return make(fields);
+  },
 };`;
 const asModule = (source) => `data:text/javascript,${encodeURIComponent(source)}`;
 
@@ -153,7 +160,16 @@ async function openHost(root, defaultLocale, openings = new Map()) {
   await mkdir(join(root, 'src'));
   await mkdir(join(root, 'locale'));
   await copyFile(new URL('../index.js', import.meta.url), join(root, 'index.mjs'));
-  for (const name of ['terms.mjs', 'identity.mjs', 'color.mjs', 'matching.mjs', 'i18n.mjs'])
+  for (const name of [
+    'terms.mjs',
+    'identity.mjs',
+    'color.mjs',
+    'matching.mjs',
+    'i18n.mjs',
+    'scopes.mjs',
+    'repository.mjs',
+    'approval.mjs',
+  ])
     await copyFile(new URL(`../src/${name}`, import.meta.url), join(root, 'src', name));
   await json(join(root, 'locale'), 'config', { defaultLocale });
   for (const language of ['en', 'fr', 'es'])
@@ -181,17 +197,42 @@ async function openHost(root, defaultLocale, openings = new Map()) {
   }
   const records = new Map();
   let failure;
-  const table = {
-    get(key) {
-      if (failure) throw failure;
-      return records.get(key);
-    },
-    async put(key, value) {
-      if (failure) throw failure;
-      records.set(key, value);
-    },
+  function makeTable() {
+    const store = new Map();
+    return {
+      store,
+      get(key) {
+        if (failure) throw failure;
+        return store.get(key);
+      },
+      async put(key, value) {
+        if (failure) throw failure;
+        store.set(key, value);
+      },
+      async delete(key) {
+        if (failure) throw failure;
+        return store.delete(key);
+      },
+      async deleteMany(keys) {
+        let removed = 0;
+        for (const key of keys) removed += store.delete(key) ? 1 : 0;
+        return removed;
+      },
+      keys: () => store.keys(),
+      entries: () => store.entries(),
+      get size() {
+        return store.size;
+      },
+    };
+  }
+  const tables = {
+    sessions: makeTable(),
+    projects: makeTable(),
+    globals: makeTable(),
+    settings: makeTable(),
   };
-  let command, tool, section;
+  let command, section;
+  const tools = new Map();
   const agent = {
     session: { id: 'session-A' },
     ctx: {
@@ -206,7 +247,7 @@ async function openHost(root, defaultLocale, openings = new Map()) {
       },
       tools: {
         register(value) {
-          tool = value;
+          tools.set(value.name, value);
           return () => {};
         },
       },
@@ -216,7 +257,7 @@ async function openHost(root, defaultLocale, openings = new Map()) {
     {
       storageDomain: {
         async open() {
-          return { table: () => table, close() {} };
+          return { table: (name) => tables[name], close() {} };
         },
       },
       effect() {},
@@ -262,8 +303,13 @@ async function openHost(root, defaultLocale, openings = new Map()) {
   await host.apply(ctx);
   return {
     command,
-    tool,
-    section,
+    tools,
+    get tool() {
+      return tools.get('session_terms_lookup');
+    },
+    get section() {
+      return section;
+    },
     agent,
     domain: host.termsDomain,
     observe(sessionId, opening) {
@@ -360,11 +406,20 @@ test('Host color commands preserve AI lookup output and return code-only validat
     assert.equal(created.ok, true);
     const entry = created.state.terms[0];
     assert.equal(entry.color, '#abcdef');
-    const originalAI = await tool.execute({}, {});
+    const lookup = async () => JSON.parse((await tool.execute({}, {})).split('\n')[0]);
+    const originalAI = await lookup();
+    assert.equal(originalAI.name, 'colored');
+    assert.equal(originalAI.note, 'context');
+    assert.equal(originalAI.color, '#abcdef');
     const updated = await request('update', { ...entry, color: '#123456', expectedVersion: 1 });
     assert.equal(updated.ok, true);
     assert.equal(updated.state.terms[0].version, 2);
-    assert.equal(await tool.execute({}, {}), originalAI);
+    // The lookup surface exposes the color, while the model-facing name and
+    // note are the authority for context deduplication.
+    const updatedAI = await lookup();
+    assert.equal(updatedAI.name, 'colored');
+    assert.equal(updatedAI.note, 'context');
+    assert.equal(updatedAI.color, '#123456');
     assert.deepEqual(await request('update', { ...entry, color: null, expectedVersion: 1 }), {
       ok: false,
       code: 'conflict',
@@ -387,7 +442,10 @@ test('Host color commands preserve AI lookup output and return code-only validat
     });
     assert.equal(reset.state.terms[0].color, null);
     assert.equal(reset.state.terms[0].version, 3);
-    assert.equal(await tool.execute({}, {}), originalAI);
+    const resetAI = await lookup();
+    assert.equal(resetAI.name, 'colored');
+    assert.equal(resetAI.note, 'context');
+    assert.equal(resetAI.color, null);
   });
 });
 
