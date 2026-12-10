@@ -57,17 +57,22 @@ export function createApprovalCards({ React, ui }) {
     const items = Array.isArray(approval.items) ? approval.items : [];
     const [checked, setChecked] = useState(() => items.map(() => true));
     const [reason, setReason] = useState('');
+    const [submitting, setSubmitting] = useState(false);
     const selected = items.length
       ? checked.map((value, index) => (value ? index : -1)).filter((index) => index >= 0)
       : undefined;
+    const allChecked = items.length > 0 && selected.length === items.length;
 
-    const decide = (decision) => {
-      void store.resolveApproval({
+    const decide = async (decision) => {
+      if (submitting) return;
+      setSubmitting(true);
+      const ok = await store.resolveApproval({
         approvalId: approval.approvalId,
         decision,
         ...(decision === 'approve' && selected !== undefined ? { selectedIndexes: selected } : {}),
         ...(decision === 'reject' && reason.trim() ? { reason: reason.trim() } : {}),
       });
+      if (!ok) setSubmitting(false);
     };
 
     return h(
@@ -105,7 +110,7 @@ export function createApprovalCards({ React, ui }) {
                   h('input', {
                     type: 'checkbox',
                     checked: checked[index],
-                    disabled: items.length === 1,
+                    disabled: submitting || items.length === 1,
                     'aria-label': item.name,
                     onChange: () =>
                       setChecked((previous) =>
@@ -113,7 +118,11 @@ export function createApprovalCards({ React, ui }) {
                       ),
                   }),
                 ),
-                h('span', { className: 'st-approval-name' }, item.name),
+                h(
+                  'span',
+                  { className: 'st-approval-name', style: { color: item.color ?? undefined } },
+                  item.name,
+                ),
                 item.note ? h('span', { className: 'st-row-note' }, item.note) : null,
               ),
             ),
@@ -126,13 +135,24 @@ export function createApprovalCards({ React, ui }) {
         h('input', {
           className: 'st-field',
           value: reason,
+          disabled: submitting,
           onChange: (event) => setReason(event.target.value),
         }),
       ),
       h(
         'div',
         { className: 'st-actions' },
-        button(t('approvalReject'), () => decide('reject'), { className: 'st-btn st-danger' }),
+        items.length > 1
+          ? button(
+              t(allChecked ? 'deselectAll' : 'approvalSelectAll'),
+              () => setChecked(items.map(() => !allChecked)),
+              { disabled: submitting },
+            )
+          : null,
+        button(t('approvalReject'), () => void decide('reject'), {
+          className: 'st-btn st-danger',
+          disabled: submitting,
+        }),
         items.length
           ? h(
               'span',
@@ -142,9 +162,9 @@ export function createApprovalCards({ React, ui }) {
               String(selected.length),
             )
           : null,
-        button(t('approvalApprove'), () => decide('approve'), {
+        button(t('approvalApprove'), () => void decide('approve'), {
           className: 'st-btn st-primary',
-          disabled: items.length > 0 && selected.length === 0,
+          disabled: submitting || (items.length > 0 && selected.length === 0),
         }),
       ),
     );

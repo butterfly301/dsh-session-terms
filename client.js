@@ -69,6 +69,11 @@
       pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
     };
   }
+  function acceptableRevision(previous, next) {
+    if (!previous) return true;
+    if ((previous.projectId ?? null) !== (next.projectId ?? null)) return true;
+    return next.revision >= previous.revision;
+  }
   var errorOf = (result) => result?.ok === false ? {
     ...typeof result.error === "object" && result.error ? result.error : {},
     code: result.code ?? result.error?.code ?? "failed"
@@ -115,7 +120,7 @@
       undo: null,
       editorRequest: null
     };
-    let alive = true, pendingLoad = null, queuedRefresh = null, writing = false, undoTimer;
+    let alive = true, pendingLoad = null, pendingPoll = null, queuedRefresh = null, writing = false, undoTimer;
     const listeners = /* @__PURE__ */ new Set();
     const publish = (patch) => {
       if (!alive) return;
@@ -146,7 +151,7 @@
         try {
           const result = await call("get", {});
           if (!alive) return false;
-          if (result?.ok === true && validData(result.state) && (!snapshot.data || result.state.revision >= snapshot.data.revision)) {
+          if (result?.ok === true && validData(result.state) && acceptableRevision(snapshot.data, result.state)) {
             publish({ data: normalized(result.state), ...preserveError ? {} : { error: null } });
             return true;
           }
@@ -186,6 +191,29 @@
         };
       },
       load: () => load(),
+      poll() {
+        if (!alive || writing || pendingLoad || pendingPoll || !snapshot.data)
+          return Promise.resolve(false);
+        pendingPoll = Promise.resolve().then(async () => {
+          try {
+            const result = await call("get", {});
+            if (!alive || writing || !snapshot.data) return false;
+            if (result?.ok === true && validData(result.state) && acceptableRevision(snapshot.data, result.state)) {
+              const next = normalized(result.state);
+              if (JSON.stringify(next) !== JSON.stringify(snapshot.data)) {
+                publish({ data: next });
+              }
+              return true;
+            }
+            return false;
+          } finally {
+            pendingPoll = null;
+            lifecycle();
+          }
+        });
+        lifecycle();
+        return pendingPoll;
+      },
       async mutate(action, payload = {}) {
         if (!alive || writing || pendingLoad || !snapshot.data) return false;
         const previous = snapshot.data;
@@ -198,7 +226,7 @@
         try {
           const result = await call(action, { ...payload, scope, expectedRevision });
           if (!alive) return false;
-          if (result?.ok === true && validData(result.state) && result.state.revision >= previous.revision) {
+          if (result?.ok === true && validData(result.state) && acceptableRevision(previous, result.state)) {
             publish({ data: normalized(result.state), error: null });
             if (action === "delete") {
               const library = libraryOf(previous, scope);
@@ -251,7 +279,7 @@
       }
     };
     internals.set(store, {
-      pending: () => writing || pendingLoad !== null || queuedRefresh !== null
+      pending: () => writing || pendingLoad !== null || pendingPoll !== null || queuedRefresh !== null
     });
     return store;
   }
@@ -307,6 +335,14 @@
         if (disposed) return Promise.resolve([]);
         return Promise.all(
           [...entries.values()].filter((entry) => entry.store.active()).map((entry) => entry.store.load())
+        );
+      },
+      pollActive() {
+        if (disposed) return Promise.resolve([]);
+        return Promise.all(
+          [...entries.values()].filter((entry) => entry.store.active()).map(
+            (entry) => entry.store.getSnapshot().data ? entry.store.poll() : entry.store.load()
+          )
         );
       },
       dispose() {
@@ -482,7 +518,86 @@
         ) : null
       );
     }
-    return { button, iconButton, Modal, Status, errorText };
+    function permissionIcon(level, size = 16) {
+      const svgProps = {
+        width: size,
+        height: size,
+        viewBox: "0 0 16 16",
+        fill: "none",
+        className: "st-perm-icon",
+        "aria-hidden": true,
+        focusable: "false",
+        strokeWidth: 1
+      };
+      if (level === "deny") {
+        return h(
+          "svg",
+          svgProps,
+          h("path", {
+            d: "M5.08545 8.13775L7.18455 10.2368C7.26636 10.3187 7.4003 10.3142 7.47649 10.2271L11.5148 5.61194",
+            stroke: "currentColor"
+          }),
+          h("path", {
+            d: "M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L13.9245 3.84317V7.11961C13.9245 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2.07544 11.6089 2.07544 7.11961V3.84317L6.59624 2.14853Z",
+            stroke: "currentColor",
+            strokeLinejoin: "round"
+          })
+        );
+      }
+      if (level === "ask") {
+        return h(
+          "svg",
+          svgProps,
+          h("path", {
+            d: "M6.4209 1.68067C7.43922 1.299 8.56177 1.29898 9.58008 1.68067L14.0996 3.375C14.2946 3.44811 14.4236 3.63455 14.4238 3.84278V6.89063C14.1115 6.71853 13.7761 6.58312 13.4238 6.48926V4.18946L9.22852 2.61621C8.43657 2.31947 7.56341 2.31939 6.77148 2.61621L2.5752 4.18946V7.11914C2.5752 11.1796 5.52369 13.056 8 14.0391C8.27653 13.9293 8.55827 13.8067 8.8418 13.6729C9.07101 13.9468 9.33228 14.1929 9.62012 14.4053C9.12409 14.6579 8.63578 14.8696 8.17871 15.0449C8.0637 15.0889 7.93628 15.0889 7.82129 15.0449C5.22011 14.0472 1.5752 11.9381 1.5752 7.11914V3.84278C1.57541 3.63469 1.70463 3.44821 1.89941 3.375L6.4209 1.68067Z",
+            fill: "currentColor"
+          }),
+          h("path", { d: "M5.26392 6.60339H10.7361", stroke: "currentColor" }),
+          h("path", { d: "M5.26392 9.86902H8.32833", stroke: "currentColor" }),
+          h("path", {
+            d: "M10.0317 13.2229C10.263 13.3929 10.4943 13.563 10.7256 13.733C10.7932 13.6482 10.8608 13.5634 10.9284 13.4786C12.1455 11.9522 13.3626 10.4258 14.5798 8.89935C14.6474 8.81455 14.715 8.72975 14.7826 8.64495C14.4143 8.37419 14.046 8.10344 13.6777 7.83268C13.6169 7.92252 13.5562 8.01236 13.4954 8.10219C12.4016 9.71926 11.3078 11.3363 10.214 12.9534C10.1532 13.0432 10.0924 13.1331 10.0317 13.2229Z",
+            fill: "currentColor"
+          }),
+          h("path", {
+            d: "M12.6516 12.6696C12.6516 12.925 12.6516 13.1804 12.6516 13.4359C12.6952 13.4378 12.7387 13.4398 12.7823 13.4417C13.5663 13.4768 14.3504 13.5118 15.1345 13.5469C15.178 13.5488 15.2216 13.5508 15.2651 13.5527C15.2651 13.2194 15.2651 12.8861 15.2651 12.5527C15.2216 12.5547 15.178 12.5566 15.1345 12.5586C14.3504 12.5936 13.5663 12.6287 12.7823 12.6637C12.7387 12.6657 12.6952 12.6676 12.6516 12.6696Z",
+            fill: "currentColor"
+          })
+        );
+      }
+      return h(
+        "svg",
+        svgProps,
+        h("path", {
+          d: "M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L13.9245 3.84317V7.11961C13.9245 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2.07544 11.6089 2.07544 7.11961V3.84317L6.59624 2.14853Z",
+          stroke: "currentColor",
+          strokeLinejoin: "round"
+        }),
+        h("path", { d: "M8 4.39209V9.89209", stroke: "currentColor" }),
+        h("path", { d: "M8 10.8081V11.8081", stroke: "currentColor" })
+      );
+    }
+    function checkIcon(size = 14) {
+      return h(
+        "svg",
+        {
+          width: size,
+          height: size,
+          viewBox: "0 0 16 16",
+          fill: "none",
+          className: "st-perm-check",
+          "aria-hidden": true,
+          focusable: "false"
+        },
+        h("path", {
+          d: "M3.5 8.2 6.6 11.3 12.8 4.8",
+          stroke: "currentColor",
+          strokeWidth: 1.4,
+          strokeLinecap: "round",
+          strokeLinejoin: "round"
+        })
+      );
+    }
+    return { button, iconButton, permissionIcon, checkIcon, Modal, Status, errorText };
   }
 
   // src/client/color-values.mjs
@@ -1120,6 +1235,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       initialName = "",
       underlying = null,
       defaultScope,
+      onEditTerm,
       onClose,
       t
     }) {
@@ -1141,9 +1257,10 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const missing = Boolean(entry && data && !latest);
       const conflict = Boolean(entry && latest && latest.version !== entry.version);
       const busy = state.busy || state.loading;
-      const lower = !entry && underlying ? underlying : entry === null && data ? data.all.find(
-        (item) => item.scope !== "session" && item.name === name && !item.shadowedBy
-      ) : null;
+      const initialLower = underlying?.term ? { ...underlying.term, scope: underlying.scope ?? underlying.term.scope } : underlying;
+      const lower = !entry && scope === "session" ? initialLower && (!name.trim() || name.trim() === initialLower.name) ? initialLower : data ? data.all.find(
+        (item) => item.scope !== "session" && item.name === name.trim() && !item.shadowedBy
+      ) ?? null : null : null;
       function close() {
         if (!store.getSnapshot().busy) onClose();
       }
@@ -1166,7 +1283,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       }
       function editOriginal() {
         if (!lower) return;
-        store.openEditor({ term: { ...lower, scope: lower.scope } });
+        const target = { ...lower, scope: lower.scope };
+        if (onEditTerm) onEditTerm(target);
+        else store.openEditor({ term: target });
       }
       async function save(event) {
         event.preventDefault();
@@ -1179,7 +1298,8 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           return;
         }
         if (scope === "project" && !snapshot.data.project) {
-          setInvalid(true);
+          setNotice(false);
+          store.setError({ code: "no-project" });
           return;
         }
         if (entry) {
@@ -1188,28 +1308,28 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           );
           if (!current || current.version !== entry.version) return;
         }
-        const duplicate = termsOfScope(snapshot.data, scope).find(
-          (item) => item.name === clean && item.id !== entry?.id
-        );
-        if (duplicate) {
-          setEntry({ ...duplicate, scope });
-          setScope(scope);
-          setName(duplicate.name);
-          setNote(duplicate.note);
-          setColor(duplicate.color ?? null);
-          setNotice(true);
-          setInvalid(false);
-          noteRef.current?.focus();
-          return;
-        }
         if (entry && scope !== entryScope) {
           const targetDuplicate = termsOfScope(snapshot.data, scope).find(
             (item) => item.name === clean
           );
           if (targetDuplicate) {
-            setInvalid(true);
             setNotice(false);
             store.setError({ code: "duplicate-name" });
+            return;
+          }
+        } else {
+          const duplicate = termsOfScope(snapshot.data, scope).find(
+            (item) => item.name === clean && item.id !== entry?.id
+          );
+          if (duplicate) {
+            setEntry({ ...duplicate, scope });
+            setScope(scope);
+            setName(duplicate.name);
+            setNote(duplicate.note);
+            setColor(duplicate.color ?? null);
+            setNotice(true);
+            setInvalid(false);
+            noteRef.current?.focus();
             return;
           }
         }
@@ -1316,7 +1436,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   var SCOPE_LABEL = { session: "scopeSession", project: "scopeProject", global: "scopeGlobal" };
   function createManager({ React, useTerms, ui, TermEditor }) {
     const { createElement: h, useEffect, useId, useState } = React;
-    const { button, iconButton, Modal, Status, errorText } = ui;
+    const { button, iconButton, permissionIcon, Modal, Status, errorText } = ui;
     function PermissionSwitch({ data, store, busy, t }) {
       return h(
         "div",
@@ -1324,9 +1444,15 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         h("span", { className: "st-perm-caption" }, t("permissionBadge")),
         ["deny", "ask", "allow"].map(
           (level) => button(
-            t(PERMISSION_LABEL[level]),
+            h(
+              "span",
+              { className: "st-perm-inner" },
+              permissionIcon(level, 15),
+              t(PERMISSION_LABEL[level])
+            ),
             () => void store.mutate("setPermission", { permission: level }),
             {
+              key: level,
               className: `st-btn st-perm-choice${data?.permission === level ? " st-perm-active" : ""}`,
               disabled: busy || !data,
               "aria-pressed": data?.permission === level
@@ -1353,7 +1479,8 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const hasProject = Boolean(data?.project);
       const activeTab = tab === "project" && !hasProject ? "all" : tab;
       const scoped = activeTab !== "all";
-      const terms = scoped ? termsOfScope(data, activeTab) : data?.all ?? [];
+      const allTerms = data?.all ?? [];
+      const terms = scoped ? allTerms.filter((term) => term.scope === activeTab) : allTerms;
       const visible = terms.filter((term) => matches(term, query));
       const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
       function parentAvailable() {
@@ -1392,14 +1519,15 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       function openEditor(term) {
         if (!parentAvailable() || selecting && term) return;
         const scope = term?.scope ?? (scoped ? activeTab : "session");
-        const current = term ? termsOfScope(store.getSnapshot().data, term.scope).find((item) => item.id === term.id) : void 0;
+        const current = term ? termsOfScope(store.getSnapshot().data, scope).find((item) => item.id === term.id) : void 0;
         if (term && !current) return;
-        setEditor(current ? { term: { ...current, scope: term.scope } } : { defaultScope: scope });
+        setEditor(current ? { term: { ...current, scope } } : { defaultScope: scope });
       }
       function removeTerm(term) {
         if (!parentAvailable() || selecting) return;
-        if (termsOfScope(store.getSnapshot().data, term.scope).some((item) => item.id === term.id))
-          void store.mutate("delete", { scope: term.scope, id: term.id });
+        const scope = term.scope ?? activeTab;
+        if (termsOfScope(store.getSnapshot().data, scope).some((item) => item.id === term.id))
+          void store.mutate("delete", { scope, id: term.id });
       }
       function beginDelete() {
         if (!parentAvailable() || !selecting) return;
@@ -1434,7 +1562,8 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       }
       const remaining = pending?.kind === "delete" ? termsOfScope(data, pending.scope).filter((term) => new Set(pending.ids).has(term.id)).map((term) => term.id).length : 0;
       function renderRow(term) {
-        const drag = dragProps(term, term.scope, store, busy || selecting || nestedOpen || !scoped);
+        const termScope = term.scope ?? activeTab;
+        const drag = dragProps(term, termScope, store, busy || selecting || nestedOpen || !scoped);
         const checked = selected.has(term.id);
         const shadowedLabel = term.shadowedBy === "session" ? t("shadowedBySession") : term.shadowedBy === "project" ? t("shadowedByProject") : null;
         const handle = selecting ? h(
@@ -1487,7 +1616,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         return h(
           "li",
           {
-            key: `${term.scope}:${term.id}`,
+            key: `${termScope}:${term.id}`,
             className: "st-row",
             "data-selected": selecting && checked,
             "data-shadowed": Boolean(term.shadowedBy),
@@ -1506,7 +1635,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               "div",
               { className: "st-row-name", style: { color: term.color ?? void 0 } },
               term.name,
-              h("span", { className: "st-row-scope" }, t(SCOPE_LABEL[term.scope])),
+              h("span", { className: "st-row-scope" }, t(SCOPE_LABEL[termScope])),
               shadowedLabel ? h("span", { className: "st-shadowed", title: shadowedLabel }, t("shadowed")) : null
             ),
             h("div", { className: "st-row-note" }, term.note || t("noNote"))
@@ -1526,7 +1655,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           )
         );
       }
-      const impact = pending && pending.scope !== "session" ? t(`impact.${pending.scope}`) : "";
+      const impact = pending?.scope === "project" ? t("impactProject") : pending?.scope === "global" ? t("impactGlobal") : "";
       return h(
         React.Fragment,
         null,
@@ -1627,7 +1756,14 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             })
           ) : null
         ),
-        editor ? h(TermEditor, { ...editor, sessionId, onClose: () => setEditor(null), t }) : null,
+        editor ? h(TermEditor, {
+          ...editor,
+          key: editor.term ? `term:${editor.term.scope}:${editor.term.id}` : `new:${editor.defaultScope ?? "session"}`,
+          sessionId,
+          onEditTerm: (targetTerm) => setEditor({ term: targetTerm }),
+          onClose: () => setEditor(null),
+          t
+        }) : null,
         pending !== null ? h(
           Modal,
           {
@@ -2024,14 +2160,19 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const items = Array.isArray(approval.items) ? approval.items : [];
       const [checked, setChecked] = useState(() => items.map(() => true));
       const [reason, setReason] = useState("");
+      const [submitting, setSubmitting] = useState(false);
       const selected = items.length ? checked.map((value, index) => value ? index : -1).filter((index) => index >= 0) : void 0;
-      const decide = (decision) => {
-        void store.resolveApproval({
+      const allChecked = items.length > 0 && selected.length === items.length;
+      const decide = async (decision) => {
+        if (submitting) return;
+        setSubmitting(true);
+        const ok = await store.resolveApproval({
           approvalId: approval.approvalId,
           decision,
           ...decision === "approve" && selected !== void 0 ? { selectedIndexes: selected } : {},
           ...decision === "reject" && reason.trim() ? { reason: reason.trim() } : {}
         });
+        if (!ok) setSubmitting(false);
       };
       return h(
         "div",
@@ -2065,14 +2206,18 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 h("input", {
                   type: "checkbox",
                   checked: checked[index],
-                  disabled: items.length === 1,
+                  disabled: submitting || items.length === 1,
                   "aria-label": item.name,
                   onChange: () => setChecked(
                     (previous) => previous.map((value, position) => position === index ? !value : value)
                   )
                 })
               ),
-              h("span", { className: "st-approval-name" }, item.name),
+              h(
+                "span",
+                { className: "st-approval-name", style: { color: item.color ?? void 0 } },
+                item.name
+              ),
               item.note ? h("span", { className: "st-row-note" }, item.note) : null
             )
           )
@@ -2084,13 +2229,22 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           h("input", {
             className: "st-field",
             value: reason,
+            disabled: submitting,
             onChange: (event) => setReason(event.target.value)
           })
         ),
         h(
           "div",
           { className: "st-actions" },
-          button(t("approvalReject"), () => decide("reject"), { className: "st-btn st-danger" }),
+          items.length > 1 ? button(
+            t(allChecked ? "deselectAll" : "approvalSelectAll"),
+            () => setChecked(items.map(() => !allChecked)),
+            { disabled: submitting }
+          ) : null,
+          button(t("approvalReject"), () => void decide("reject"), {
+            className: "st-btn st-danger",
+            disabled: submitting
+          }),
           items.length ? h(
             "span",
             { className: "st-selection-count", role: "status" },
@@ -2098,9 +2252,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             " ",
             String(selected.length)
           ) : null,
-          button(t("approvalApprove"), () => decide("approve"), {
+          button(t("approvalApprove"), () => void decide("approve"), {
             className: "st-btn st-primary",
-            disabled: items.length > 0 && selected.length === 0
+            disabled: submitting || items.length > 0 && selected.length === 0
           })
         )
       );
@@ -2125,7 +2279,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   function createDock({ React, useTerms, ui, TermEditor, Manager, focusInput }) {
     const h = React.createElement;
     const { useEffect, useId, useRef, useState } = React;
-    const { button, iconButton, Modal, errorText } = ui;
+    const { button, iconButton, permissionIcon, checkIcon, Modal, errorText } = ui;
     const ApprovalList = createApprovalCards({ React, ui });
     function TermChip({ term, scope, store, busy, onInsert, onContext, t }) {
       const id = useId();
@@ -2239,7 +2393,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           h(
             "span",
             { className: "st-perm-inner" },
-            h("span", { className: "st-perm-dot", "data-level": current }),
+            permissionIcon(current, 15),
             h("span", { className: "st-perm-text" }, t(PERMISSION_LABEL2[current]))
           ),
           () => setOpen((value) => !value),
@@ -2266,8 +2420,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 className: "st-perm-option",
                 onClick: () => choose(level)
               },
-              h("span", { className: "st-perm-dot", "data-level": level }),
-              t(PERMISSION_LABEL2[level])
+              permissionIcon(level, 15),
+              h("span", { className: "st-perm-option-label" }, t(PERMISSION_LABEL2[level])),
+              current === level ? checkIcon() : null
             )
           )
         ) : null
@@ -2353,6 +2508,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         errorText(state.error, t)
       ) : h("span", { className: "st-status", role: "status" }, t("loading"));
       const groups = data?.groups ?? { session: [], project: [], global: [] };
+      const hasMatches = ["session", "project", "global"].some(
+        (scope) => (groups[scope] ?? []).some((term) => matches(term, query))
+      );
       return h(
         React.Fragment,
         null,
@@ -2423,17 +2581,21 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               value: query,
               onChange: (event) => setQuery(event.target.value)
             }),
-            ["session", "project", "global"].map(
-              (scope) => h(Group, {
-                key: scope,
-                scope,
-                terms: groups[scope] ?? [],
-                query,
-                chipFor,
-                t
-              })
-            ),
-            h("span", { className: "st-muted" }, query ? t("noResults") : null)
+            h(
+              "div",
+              { className: "st-groups" },
+              ["session", "project", "global"].map(
+                (scope) => h(Group, {
+                  key: scope,
+                  scope,
+                  terms: groups[scope] ?? [],
+                  query,
+                  chipFor,
+                  t
+                })
+              ),
+              query && !hasMatches ? h("span", { className: "st-muted" }, t("noResults")) : null
+            )
           ) : null,
           state.error && (expanded || data) ? h(
             "div",
@@ -2521,9 +2683,22 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   };
   function createSidebar({ React, ui }) {
     const { createElement: h, useEffect, useRef, useState } = React;
-    const { button, iconButton, Modal, errorText } = ui;
+    const { button, iconButton, permissionIcon, Modal, errorText } = ui;
     const ColorField = createColorField(React);
-    function Editor({ scope, projectId, term, revision, request, sessionId, onClose, t }) {
+    function Editor({
+      scope,
+      projectId,
+      workspaces,
+      term,
+      revision,
+      request,
+      sessionId,
+      onSaved,
+      onClose,
+      t
+    }) {
+      const initialTarget = scope === "global" ? "global" : projectId;
+      const [target, setTarget] = useState(initialTarget);
       const [name, setName] = useState(term?.name ?? "");
       const [note, setNote] = useState(term?.note ?? "");
       const [color, setColor] = useState(term?.color ?? null);
@@ -2539,20 +2714,32 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           nameRef.current?.focus();
           return;
         }
+        const targetScope = target === "global" ? "global" : "project";
+        const targetProjectId = target === "global" ? void 0 : target;
+        const sameLibrary = target === initialTarget;
         setBusy(true);
         const payload = term ? {
           scope,
           projectId,
+          targetScope,
+          ...targetProjectId !== void 0 ? { targetProjectId } : {},
           id: term.id,
           expectedVersion: term.version,
           name: clean,
           note,
           color,
-          expectedRevision: revision
-        } : { scope, projectId, name: clean, note, color, expectedRevision: revision };
+          ...sameLibrary ? { expectedRevision: revision } : {}
+        } : {
+          scope: targetScope,
+          ...targetProjectId !== void 0 ? { projectId: targetProjectId } : {},
+          name: clean,
+          note,
+          color,
+          ...sameLibrary ? { expectedRevision: revision } : {}
+        };
         const result = await request(sessionId, term ? "update" : "create", payload);
         setBusy(false);
-        if (result?.ok) onClose();
+        if (result?.ok) await onSaved();
         else setError({ code: result?.code ?? "failed" });
       }
       return h(
@@ -2564,6 +2751,31 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           h(
             "div",
             { className: "st-body", style: { padding: 0 } },
+            h(
+              "label",
+              { className: "st-label" },
+              t("scopes"),
+              h(
+                "select",
+                {
+                  className: "st-field st-select",
+                  value: target,
+                  disabled: busy,
+                  onChange: (event) => {
+                    setTarget(event.target.value);
+                    setError(null);
+                  }
+                },
+                h("option", { value: "global" }, t("sidebarGlobal")),
+                workspaces.map(
+                  (workspace) => h(
+                    "option",
+                    { key: workspace.projectId, value: workspace.projectId },
+                    workspace.title || workspace.directory
+                  )
+                )
+              )
+            ),
             h(
               "label",
               { className: "st-label" },
@@ -2609,7 +2821,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         )
       );
     }
-    function Page({ sessionId, request, t }) {
+    function Page({ sessionId, request, onChanged, t }) {
       const [workspaces, setWorkspaces] = useState([]);
       const [selected, setSelected] = useState("global");
       const [data, setData] = useState(null);
@@ -2629,17 +2841,17 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         const result = await request(sessionId, "listWorkspaces", {});
         if (result?.ok) setWorkspaces(Array.isArray(result.workspaces) ? result.workspaces : []);
       }
-      async function loadSelected() {
-        setLoading(true);
+      async function loadSelected({ silent = false } = {}) {
+        if (!silent) setLoading(true);
         const result = selected === "global" ? await request(sessionId, "get", {}) : await request(sessionId, "getWorkspace", { projectId });
-        setLoading(false);
+        if (!silent) setLoading(false);
         if (result?.ok) {
           setData(result.state);
           setRevision(
             selected === "global" ? result.state?.global?.revision ?? 0 : result.state?.project?.revision ?? 0
           );
           setError(null);
-        } else setError({ code: result?.code ?? "failed" });
+        } else if (!silent) setError({ code: result?.code ?? "failed" });
       }
       useEffect(() => {
         void loadList();
@@ -2649,16 +2861,17 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       }, [selected, sessionId]);
       useEffect(() => {
         const timer = setInterval(() => {
-          if (document.visibilityState === "visible") {
+          if (document.visibilityState === "visible" && !busy && !editor) {
             void loadList();
-            void loadSelected();
+            void loadSelected({ silent: true });
           }
         }, 3e3);
         return () => clearInterval(timer);
-      }, [selected, sessionId]);
+      }, [selected, sessionId, busy, editor]);
       async function refreshAll() {
         await loadList();
-        await loadSelected();
+        await loadSelected({ silent: true });
+        onChanged?.();
       }
       async function persist(action, payload, options = {}) {
         if (busy) return false;
@@ -2682,8 +2895,10 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         setBusy(true);
         const result = await request(sessionId, "setPermission", { projectId, permission: level });
         setBusy(false);
-        if (result?.ok) await loadSelected();
-        else setError({ code: result?.code ?? "failed" });
+        if (result?.ok) {
+          await loadSelected({ silent: true });
+          onChanged?.();
+        } else setError({ code: result?.code ?? "failed" });
       }
       async function confirmDelete() {
         if (!pendingDelete) return;
@@ -2691,10 +2906,10 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           if (await persist("clear", {})) setPendingDelete(null);
           return;
         }
-        if (await persist("delete", { id: pendingDelete.id })) setPendingDelete(null);
+        if (await persist("delete", { id: pendingDelete.term.id })) setPendingDelete(null);
       }
       async function move(term, direction) {
-        if (busy || selected === "global") return;
+        if (busy) return;
         const ids = terms.map((item) => item.id);
         const from = ids.indexOf(term.id);
         const to = from + direction;
@@ -2775,11 +2990,21 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             { className: "st-perm-row", role: "group", "aria-label": t("permissionBadge") },
             h("span", { className: "st-perm-caption" }, t("permissionBadge")),
             ["deny", "ask", "allow"].map(
-              (level) => button(t(PERMISSION_LABEL3[level]), () => void setPermission(level), {
-                className: `st-btn st-perm-choice${permission === level ? " st-perm-active" : ""}`,
-                disabled: busy || loading,
-                "aria-pressed": permission === level
-              })
+              (level) => button(
+                h(
+                  "span",
+                  { className: "st-perm-inner" },
+                  permissionIcon(level, 15),
+                  t(PERMISSION_LABEL3[level])
+                ),
+                () => void setPermission(level),
+                {
+                  key: level,
+                  className: `st-btn st-perm-choice${permission === level ? " st-perm-active" : ""}`,
+                  disabled: busy || loading,
+                  "aria-pressed": permission === level
+                }
+              )
             )
           ),
           error ? h("p", { className: "st-error", role: "alert" }, errorText(error, t)) : null,
@@ -2804,7 +3029,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 h(
                   "div",
                   { className: "st-row-actions" },
-                  selected === "global" ? null : h(
+                  h(
                     "button",
                     {
                       type: "button",
@@ -2816,7 +3041,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                     },
                     "↑"
                   ),
-                  selected === "global" ? null : h(
+                  h(
                     "button",
                     {
                       type: "button",
@@ -2846,13 +3071,19 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           )
         ),
         editor ? h(Editor, {
+          key: editor.term ? `term:${scope}:${editor.term.id}` : `new:${scope}:${projectId ?? ""}`,
           scope,
           projectId,
+          workspaces,
           term: editor.term,
           revision,
           request,
           sessionId,
           t,
+          onSaved: async () => {
+            setEditor(null);
+            await refreshAll();
+          },
           onClose: () => setEditor(null)
         }) : null,
         pendingDelete ? h(
@@ -2867,7 +3098,11 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             null,
             t(pendingDelete === "clear" ? "clearScopeDetail" : "deleteSelectedDetail")
           ),
-          pendingDelete !== "clear" && selected !== "global" ? h("p", { className: "st-approval-impact" }, t("impactProject")) : null,
+          h(
+            "p",
+            { className: "st-approval-impact" },
+            t(selected === "global" ? "impactGlobal" : "impactProject")
+          ),
           h(
             "div",
             { className: "st-actions" },
@@ -2883,9 +3118,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         ) : null
       );
     }
-    return function SidebarEntry({ sessionId, request, t }) {
+    return function SidebarEntry({ sessionId, request, onChanged, t }) {
       if (!sessionId) return h("p", { className: "st-muted" }, t("sidebarSelectHint"));
-      return h(Page, { sessionId, request, t });
+      return h(Page, { sessionId, request, onChanged, t });
     };
   }
 
@@ -2926,8 +3161,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         "conversation",
         "sessions",
         "remote",
-        "remote.commands",
-        "layout"
+        "remote.commands"
       ],
       apply(ctx) {
         const request = createTermsRequest(ctx.remote.commands);
@@ -2978,7 +3212,12 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             ctx.sessions.list.getSnapshot
           );
           const sessionId = currentSessionId();
-          return h(Sidebar, { sessionId, request, t });
+          return h(Sidebar, {
+            sessionId,
+            request,
+            onChanged: () => void registry.pollActive(),
+            t
+          });
         }
         ctx.effect(() => () => registry.dispose(), "session-terms: state");
         ctx.effect(
@@ -3003,7 +3242,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         }, "session-terms: styles");
         ctx.effect(() => {
           const refresh = () => {
-            if (document.visibilityState === "visible") void registry.refreshActive();
+            if (document.visibilityState === "visible") void registry.pollActive();
           };
           window.addEventListener("focus", refresh);
           document.addEventListener("visibilitychange", refresh);
@@ -3045,7 +3284,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               name: "sidebar.panellist",
               id: PANEL_ID,
               order: 40,
-              label: () => localize("sidebarTitle"),
+              label: () => translate("sidebarTitle"),
               locale: NAMESPACE
             },
             PanelIcon
@@ -3067,10 +3306,10 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }
 
   // session-terms:session-terms:locales
-  var session_terms_locales_default = { "dictionaries": { "en": { "terms": "Terms", "add": "Add", "manage": "Manage", "expand": "Expand terms", "collapse": "Collapse terms", "search": "Search terms and notes", "name": "Term", "note": "Note", "color": "Text color", "defaultColor": "Default color", "colorPreview": "Preview", "colorPicker": "Color picker", "colorPresets": "Preset colors", "colorSaturationValue": "Saturation and value", "colorSvKeyboard": "Use Left and Right to adjust saturation, Up and Down to adjust value. Hold Shift for larger steps.", "closeColorPicker": "Close color picker", "customColor": "Custom color", "colorHue": "Hue", "colorSaturation": "Saturation", "colorValue": "Value", "colorRed": "Red", "colorGreen": "Green", "colorBlue": "Blue", "colorRedValue": "Red value", "colorGreenValue": "Green value", "colorBlueValue": "Blue value", "colorHex": "Hex", "colorHexInvalid": "Enter six hexadecimal digits, such as #2868B4.", "noNote": "No note", "managerEmpty": "You haven’t added any terms yet~", "noResults": "No matching terms", "edit": "Edit", "remove": "Delete", "multiSelect": "Select multiple", "exitMultiSelect": "Exit selection mode", "selectAll": "Select all", "deselectAll": "Deselect all", "selectTerm": "Select", "deselectTerm": "Deselect", "selected": "Selected:", "deleteSelected": "Delete selected terms", "deleteSelectedTitle": "Delete selected terms?", "deleteSelectedDetail": "The selected terms and their notes will be deleted. This cannot be undone.", "confirmDelete": "Confirm deletion", "editorConflict": "This term changed elsewhere. Your draft is kept. Load the latest content before editing again.", "editorMissing": "This term was deleted. Load the latest content to save your retained draft as a new term.", "reloadLatest": "Load latest content", "noRemainingSelection": "No selected terms remain.", "clear": "Clear term library", "clearTitle": "Clear this session’s term library?", "clearDetail": "All terms and notes will be deleted. This cannot be undone.", "cancel": "Cancel", "save": "Save", "close": "Close", "addTitle": "Add term", "editTitle": "Edit term", "manageTitle": "Session term library", "required": "Enter a term name", "duplicate": "Opened the existing term and kept its note", "deleted": "Term deleted", "undo": "Undo", "loading": "Loading terms", "retry": "Retry", "transport": "The term service is not connected", "failed": "The term operation failed", "invalid": "The term service returned invalid data", "insertFailed": "The term could not be inserted. Your draft is unchanged. Choose an insertion point and try again.", "quoteText": "Quote text", "pin": "Save as term", "selectionExpired": "The selection expired. Select the text again.", "drag": "Drag to reorder terms", "busy": "Saving", "total": "Total terms", "scopes": "Scope", "scopeAll": "All", "scopeLocked": "This session has no workspace, so project terms are unavailable.", "underlyingExists": "A term with this name exists in the project or global library. A session override will be created.", "editOriginal": "Edit the original term", "shadowed": "Overridden", "shadowedBySession": "Overridden by a session term", "shadowedByProject": "Overridden by a project term", "permissionBadge": "Agent permission", "permissionDeny": "No permission", "permissionAsk": "Ask before each change", "permissionAllow": "Full permission", "permissionHint": "Controls whether AI can write to the term library", "tabAll": "All", "tabSession": "Session", "tabProject": "Project", "tabGlobal": "Global", "clearScopeTitle": "Clear this scope?", "clearScopeDetail": "All terms and notes in this scope will be deleted. This cannot be undone.", "sidebarTitle": "Term library", "sidebarGlobal": "Global library", "sidebarWorkspaces": "Workspaces", "sidebarEmptyWorkspaces": "No workspaces yet", "sidebarSelectHint": "Choose the global library or a workspace on the left to manage terms.", "approvalTitle": "AI requests a term library change", "approvalApprove": "Approve", "approvalReject": "Reject", "approvalReason": "Reason for rejection, optional", "approvalSelectAll": "Select all", "approvalSelected": "Selected", "approvalCreate": "Create", "approvalUpdate": "Update", "approvalDelete": "Delete", "approvalMove": "Move", "approvalBefore": "Before", "approvalAfter": "After", "approvalTarget": "Target scope", "approvalWaiting": "Waiting for approval", "layerEmpty": "No terms in this scope", "projectTitle": "Project", "moveTitle": "Move to another scope", "impactProject": "Changes to the project library affect every session in this project.", "impactGlobal": "Changes to the global library affect every session.", "scopeSession": "Session", "scopeProject": "Project", "scopeGlobal": "Global", "errors.invalid-name": "Enter a term name.", "errors.invalid-note": "The note must be text.", "errors.invalid-color": "Choose a valid color.", "errors.duplicate-name": "This name already exists. Edit the existing term.", "errors.missing-term": "This term was deleted. Refresh and try again.", "errors.conflict": "The term library changed in another window. Refresh and try again.", "errors.invalid-restore": "This term cannot be restored.", "errors.duplicate-id": "This term has already been restored.", "errors.invalid-selection": "Select one or more valid terms and try again.", "errors.invalid-order": "The term list changed. Refresh before reordering.", "errors.invalid-expanded": "The expanded state is invalid.", "errors.unknown-action": "This term operation is not supported.", "errors.invalid-session": "The session identifier is missing.", "errors.session-mismatch": "You cannot modify another session’s term library.", "errors.invalid-request": "The term request is invalid.", "errors.operation-failed": "The term operation failed. Try again.", "errors.no-project": "This session has no workspace, so project terms are unavailable.", "errors.unknown-scope": "That term scope is invalid.", "errors.invalid-permission": "That permission setting is invalid.", "errors.invalid-workspace-list": "The workspace list was invalid, so cleanup was skipped.", "errors.invalid-session-list": "The session list was invalid, so cleanup was skipped.", "errors.missing-approval": "This approval request is no longer pending.", "errors.approval-cancelled": "The approval was cancelled.", "errors.invalid-move": "A term cannot move to the same scope.", "errors.unsupported-action": "This scope does not support that operation." }, "zh": { "terms": "术语", "add": "新增", "manage": "管理", "expand": "展开术语", "collapse": "收起术语", "search": "搜索术语和备注", "name": "术语", "note": "备注", "color": "文字颜色", "defaultColor": "默认颜色", "colorPreview": "预览", "colorPicker": "颜色选择器", "colorPresets": "预设颜色", "colorSaturationValue": "饱和度与明度", "colorSvKeyboard": "左右方向键调整饱和度，上下方向键调整明度，按住 Shift 可加大步幅。", "closeColorPicker": "关闭颜色选择器", "customColor": "自定义颜色", "colorHue": "色相", "colorSaturation": "饱和度", "colorValue": "明度", "colorRed": "红色", "colorGreen": "绿色", "colorBlue": "蓝色", "colorRedValue": "红色数值", "colorGreenValue": "绿色数值", "colorBlueValue": "蓝色数值", "colorHex": "十六进制", "colorHexInvalid": "请输入六位十六进制颜色，例如 #2868B4。", "noNote": "暂无备注", "managerEmpty": "您还没有添加术语哦~", "noResults": "没有匹配的术语", "edit": "编辑", "remove": "删除", "multiSelect": "多选", "exitMultiSelect": "退出多选", "selectAll": "全选", "deselectAll": "取消全选", "selectTerm": "选中", "deselectTerm": "取消选中", "selected": "已选", "deleteSelected": "删除所选术语", "deleteSelectedTitle": "删除所选术语？", "deleteSelectedDetail": "所选术语及备注将被删除，此操作无法撤销。", "confirmDelete": "确认删除", "editorConflict": "该术语已在其他位置修改，草稿已保留。请载入最新内容后重新编辑。", "editorMissing": "该术语已被删除。载入最新内容后，可将保留的草稿另存为新术语。", "reloadLatest": "载入最新内容", "noRemainingSelection": "所选术语均已不存在。", "clear": "清空术语库", "clearTitle": "清空当前会话的术语库？", "clearDetail": "全部术语和备注都将被删除，此操作无法撤销。", "cancel": "取消", "save": "保存", "close": "关闭", "addTitle": "新增术语", "editTitle": "编辑术语", "manageTitle": "会话术语库", "required": "请输入术语名称", "duplicate": "已打开同名术语，原备注已保留", "deleted": "术语已删除", "undo": "撤销", "loading": "正在读取术语", "retry": "重试", "transport": "术语服务尚未连接", "failed": "术语操作失败", "invalid": "术语服务返回了无效数据", "insertFailed": "未能插入术语，草稿已保留。请重新选择插入位置后重试。", "quoteText": "引用文本", "pin": "收录为术语", "selectionExpired": "选区已失效，请重新选择文字", "drag": "拖动调整术语顺序", "busy": "正在保存", "total": "术语总数", "scopes": "作用域", "scopeAll": "全部", "scopeLocked": "当前会话没有工作区，无法使用项目级术语。", "underlyingExists": "项目级或全局级已有同名术语，将新建会话级覆盖词条。", "editOriginal": "编辑原词条", "shadowed": "已被覆盖", "shadowedBySession": "被会话级词条覆盖", "shadowedByProject": "被项目级词条覆盖", "permissionBadge": "Agent 权限", "permissionDeny": "不给权限", "permissionAsk": "每次修改需审批", "permissionAllow": "完全权限", "permissionHint": "控制 AI 能否写入术语库", "tabAll": "全部", "tabSession": "会话", "tabProject": "项目", "tabGlobal": "全局", "clearScopeTitle": "清空本层术语？", "clearScopeDetail": "该层的全部术语和备注都将被删除，此操作无法撤销。", "sidebarTitle": "术语库", "sidebarGlobal": "全局术语库", "sidebarWorkspaces": "工作区", "sidebarEmptyWorkspaces": "尚无工作区", "sidebarSelectHint": "选择左侧的全局或工作区来管理术语。", "approvalTitle": "AI 请求修改术语库", "approvalApprove": "同意", "approvalReject": "拒绝", "approvalReason": "拒绝理由，可留空", "approvalSelectAll": "全选", "approvalSelected": "已选", "approvalCreate": "新增", "approvalUpdate": "修改", "approvalDelete": "删除", "approvalMove": "迁移", "approvalBefore": "修改前", "approvalAfter": "修改后", "approvalTarget": "目标层级", "approvalWaiting": "等待审批", "layerEmpty": "该层暂无术语", "projectTitle": "项目", "moveTitle": "迁移到其他层级", "impactProject": "项目术语库变更将对本项目所有会话生效。", "impactGlobal": "全局术语库变更将对所有会话生效。", "scopeSession": "会话", "scopeProject": "项目", "scopeGlobal": "全局", "errors.invalid-name": "请填写术语名称。", "errors.invalid-note": "备注必须是文字。", "errors.invalid-color": "请选择有效的颜色。", "errors.duplicate-name": "该名称已存在，请编辑原词条。", "errors.missing-term": "词条已被删除，请刷新后重试。", "errors.conflict": "术语库已在其他窗口更新，请刷新后重试。", "errors.invalid-restore": "无法恢复该词条。", "errors.duplicate-id": "词条已恢复。", "errors.invalid-selection": "请选择有效的术语后重试。", "errors.invalid-order": "词条列表已变化，请刷新后重新排序。", "errors.invalid-expanded": "展开状态无效。", "errors.unknown-action": "不支持的术语操作。", "errors.invalid-session": "缺少会话标识。", "errors.session-mismatch": "不能操作其他会话的术语库。", "errors.invalid-request": "术语请求格式无效。", "errors.operation-failed": "术语操作失败，请重试。", "errors.no-project": "当前会话没有工作区，无法使用项目级术语。", "errors.unknown-scope": "术语作用域无效。", "errors.invalid-permission": "权限设置无效。", "errors.invalid-workspace-list": "工作区列表无效，已跳过清理。", "errors.invalid-session-list": "会话列表无效，已跳过清理。", "errors.missing-approval": "该审批请求已失效。", "errors.approval-cancelled": "审批已取消。", "errors.invalid-move": "不能迁移到原层级。", "errors.unsupported-action": "该层不支持这个操作。" } }, "errorCodes": ["approval-cancelled", "conflict", "duplicate-id", "duplicate-name", "invalid-color", "invalid-expanded", "invalid-move", "invalid-name", "invalid-note", "invalid-order", "invalid-permission", "invalid-request", "invalid-restore", "invalid-selection", "invalid-session", "invalid-session-list", "invalid-workspace-list", "missing-approval", "missing-term", "no-project", "operation-failed", "session-mismatch", "unknown-action", "unknown-scope", "unsupported-action"] };
+  var session_terms_locales_default = { "dictionaries": { "en": { "terms": "Terms", "add": "Add", "manage": "Manage", "expand": "Expand terms", "collapse": "Collapse terms", "search": "Search terms and notes", "name": "Term", "note": "Note", "color": "Text color", "defaultColor": "Default color", "colorPreview": "Preview", "colorPicker": "Color picker", "colorPresets": "Preset colors", "colorSaturationValue": "Saturation and value", "colorSvKeyboard": "Use Left and Right to adjust saturation, Up and Down to adjust value. Hold Shift for larger steps.", "closeColorPicker": "Close color picker", "customColor": "Custom color", "colorHue": "Hue", "colorSaturation": "Saturation", "colorValue": "Value", "colorRed": "Red", "colorGreen": "Green", "colorBlue": "Blue", "colorRedValue": "Red value", "colorGreenValue": "Green value", "colorBlueValue": "Blue value", "colorHex": "Hex", "colorHexInvalid": "Enter six hexadecimal digits, such as #2868B4.", "noNote": "No note", "managerEmpty": "You haven’t added any terms yet~", "noResults": "No matching terms", "edit": "Edit", "remove": "Delete", "multiSelect": "Select multiple", "exitMultiSelect": "Exit selection mode", "selectAll": "Select all", "deselectAll": "Deselect all", "selectTerm": "Select", "deselectTerm": "Deselect", "selected": "Selected:", "deleteSelected": "Delete selected terms", "deleteSelectedTitle": "Delete selected terms?", "deleteSelectedDetail": "The selected terms and their notes will be deleted. This cannot be undone.", "confirmDelete": "Confirm deletion", "editorConflict": "This term changed elsewhere. Your draft is kept. Load the latest content before editing again.", "editorMissing": "This term was deleted. Load the latest content to save your retained draft as a new term.", "reloadLatest": "Load latest content", "noRemainingSelection": "No selected terms remain.", "clear": "Clear term library", "clearTitle": "Clear this session’s term library?", "clearDetail": "All terms and notes will be deleted. This cannot be undone.", "cancel": "Cancel", "save": "Save", "close": "Close", "addTitle": "Add term", "editTitle": "Edit term", "manageTitle": "Term library", "required": "Enter a term name", "duplicate": "Opened the existing term and kept its note", "deleted": "Term deleted", "undo": "Undo", "loading": "Loading terms", "retry": "Retry", "transport": "The term service is not connected", "failed": "The term operation failed", "invalid": "The term service returned invalid data", "insertFailed": "The term could not be inserted. Your draft is unchanged. Choose an insertion point and try again.", "quoteText": "Quote text", "pin": "Save as term", "selectionExpired": "The selection expired. Select the text again.", "drag": "Drag to reorder terms", "busy": "Saving", "total": "Total terms", "scopes": "Scope", "scopeAll": "All", "scopeLocked": "This session has no workspace, so project terms are unavailable.", "underlyingExists": "A term with this name exists in the project or global library. A session override will be created.", "editOriginal": "Edit the original term", "shadowed": "Overridden", "shadowedBySession": "Overridden by a session term", "shadowedByProject": "Overridden by a project term", "permissionBadge": "Agent permission", "permissionDeny": "Read Only", "permissionAsk": "Ask before each change", "permissionAllow": "Full permission", "permissionHint": "Controls whether AI can write to the term library", "tabAll": "All", "tabSession": "Session", "tabProject": "Project", "tabGlobal": "Global", "clearScopeTitle": "Clear this scope?", "clearScopeDetail": "All terms and notes in this scope will be deleted. This cannot be undone.", "sidebarTitle": "Term library", "sidebarGlobal": "Global library", "sidebarWorkspaces": "Workspaces", "sidebarEmptyWorkspaces": "No workspaces yet", "sidebarSelectHint": "Choose the global library or a workspace on the left to manage terms.", "approvalTitle": "AI requests a term library change", "approvalApprove": "Approve", "approvalReject": "Reject", "approvalReason": "Reason for rejection, optional", "approvalSelectAll": "Select all", "approvalSelected": "Selected", "approvalCreate": "Create", "approvalUpdate": "Update", "approvalDelete": "Delete", "approvalMove": "Move", "approvalBefore": "Before", "approvalAfter": "After", "approvalTarget": "Target scope", "approvalWaiting": "Waiting for approval", "layerEmpty": "No terms in this scope", "projectTitle": "Project", "moveTitle": "Move to another scope", "impactProject": "Changes to the project library affect every session in this project.", "impactGlobal": "Changes to the global library affect every session.", "scopeSession": "Session", "scopeProject": "Project", "scopeGlobal": "Global", "errors.invalid-name": "Enter a term name.", "errors.invalid-note": "The note must be text.", "errors.invalid-color": "Choose a valid color.", "errors.duplicate-name": "This name already exists. Edit the existing term.", "errors.missing-term": "This term was deleted. Refresh and try again.", "errors.conflict": "The term library changed in another window. Refresh and try again.", "errors.invalid-restore": "This term cannot be restored.", "errors.duplicate-id": "This term has already been restored.", "errors.invalid-selection": "Select one or more valid terms and try again.", "errors.invalid-order": "The term list changed. Refresh before reordering.", "errors.invalid-expanded": "The expanded state is invalid.", "errors.unknown-action": "This term operation is not supported.", "errors.invalid-session": "The session identifier is missing.", "errors.session-mismatch": "You cannot modify another session’s term library.", "errors.invalid-request": "The term request is invalid.", "errors.operation-failed": "The term operation failed. Try again.", "errors.no-project": "This session has no workspace, so project terms are unavailable.", "errors.unknown-scope": "That term scope is invalid.", "errors.invalid-permission": "That permission setting is invalid.", "errors.invalid-workspace-list": "The workspace list was invalid, so cleanup was skipped.", "errors.invalid-session-list": "The session list was invalid, so cleanup was skipped.", "errors.missing-approval": "This approval request is no longer pending.", "errors.approval-cancelled": "The approval was cancelled.", "errors.invalid-move": "A term cannot move to the same scope.", "errors.unsupported-action": "This scope does not support that operation." }, "zh": { "terms": "术语", "add": "新增", "manage": "管理", "expand": "展开术语", "collapse": "收起术语", "search": "搜索术语和备注", "name": "术语", "note": "备注", "color": "文字颜色", "defaultColor": "默认颜色", "colorPreview": "预览", "colorPicker": "颜色选择器", "colorPresets": "预设颜色", "colorSaturationValue": "饱和度与明度", "colorSvKeyboard": "左右方向键调整饱和度，上下方向键调整明度，按住 Shift 可加大步幅。", "closeColorPicker": "关闭颜色选择器", "customColor": "自定义颜色", "colorHue": "色相", "colorSaturation": "饱和度", "colorValue": "明度", "colorRed": "红色", "colorGreen": "绿色", "colorBlue": "蓝色", "colorRedValue": "红色数值", "colorGreenValue": "绿色数值", "colorBlueValue": "蓝色数值", "colorHex": "十六进制", "colorHexInvalid": "请输入六位十六进制颜色，例如 #2868B4。", "noNote": "暂无备注", "managerEmpty": "您还没有添加术语哦~", "noResults": "没有匹配的术语", "edit": "编辑", "remove": "删除", "multiSelect": "多选", "exitMultiSelect": "退出多选", "selectAll": "全选", "deselectAll": "取消全选", "selectTerm": "选中", "deselectTerm": "取消选中", "selected": "已选", "deleteSelected": "删除所选术语", "deleteSelectedTitle": "删除所选术语？", "deleteSelectedDetail": "所选术语及备注将被删除，此操作无法撤销。", "confirmDelete": "确认删除", "editorConflict": "该术语已在其他位置修改，草稿已保留。请载入最新内容后重新编辑。", "editorMissing": "该术语已被删除。载入最新内容后，可将保留的草稿另存为新术语。", "reloadLatest": "载入最新内容", "noRemainingSelection": "所选术语均已不存在。", "clear": "清空术语库", "clearTitle": "清空当前会话的术语库？", "clearDetail": "全部术语和备注都将被删除，此操作无法撤销。", "cancel": "取消", "save": "保存", "close": "关闭", "addTitle": "新增术语", "editTitle": "编辑术语", "manageTitle": "术语库", "required": "请输入术语名称", "duplicate": "已打开同名术语，原备注已保留", "deleted": "术语已删除", "undo": "撤销", "loading": "正在读取术语", "retry": "重试", "transport": "术语服务尚未连接", "failed": "术语操作失败", "invalid": "术语服务返回了无效数据", "insertFailed": "未能插入术语，草稿已保留。请重新选择插入位置后重试。", "quoteText": "引用文本", "pin": "收录为术语", "selectionExpired": "选区已失效，请重新选择文字", "drag": "拖动调整术语顺序", "busy": "正在保存", "total": "术语总数", "scopes": "作用域", "scopeAll": "全部", "scopeLocked": "当前会话没有工作区，无法使用项目级术语。", "underlyingExists": "项目级或全局级已有同名术语，将新建会话级覆盖词条。", "editOriginal": "编辑原词条", "shadowed": "已被覆盖", "shadowedBySession": "被会话级词条覆盖", "shadowedByProject": "被项目级词条覆盖", "permissionBadge": "Agent 权限", "permissionDeny": "仅可查看", "permissionAsk": "每次修改需审批", "permissionAllow": "完全权限", "permissionHint": "控制 AI 能否写入术语库", "tabAll": "全部", "tabSession": "会话", "tabProject": "项目", "tabGlobal": "全局", "clearScopeTitle": "清空本层术语？", "clearScopeDetail": "该层的全部术语和备注都将被删除，此操作无法撤销。", "sidebarTitle": "术语库", "sidebarGlobal": "全局术语库", "sidebarWorkspaces": "工作区", "sidebarEmptyWorkspaces": "尚无工作区", "sidebarSelectHint": "选择左侧的全局或工作区来管理术语。", "approvalTitle": "AI 请求修改术语库", "approvalApprove": "同意", "approvalReject": "拒绝", "approvalReason": "拒绝理由，可留空", "approvalSelectAll": "全选", "approvalSelected": "已选", "approvalCreate": "新增", "approvalUpdate": "修改", "approvalDelete": "删除", "approvalMove": "迁移", "approvalBefore": "修改前", "approvalAfter": "修改后", "approvalTarget": "目标层级", "approvalWaiting": "等待审批", "layerEmpty": "该层暂无术语", "projectTitle": "项目", "moveTitle": "迁移到其他层级", "impactProject": "项目术语库变更将对本项目所有会话生效。", "impactGlobal": "全局术语库变更将对所有会话生效。", "scopeSession": "会话", "scopeProject": "项目", "scopeGlobal": "全局", "errors.invalid-name": "请填写术语名称。", "errors.invalid-note": "备注必须是文字。", "errors.invalid-color": "请选择有效的颜色。", "errors.duplicate-name": "该名称已存在，请编辑原词条。", "errors.missing-term": "词条已被删除，请刷新后重试。", "errors.conflict": "术语库已在其他窗口更新，请刷新后重试。", "errors.invalid-restore": "无法恢复该词条。", "errors.duplicate-id": "词条已恢复。", "errors.invalid-selection": "请选择有效的术语后重试。", "errors.invalid-order": "词条列表已变化，请刷新后重新排序。", "errors.invalid-expanded": "展开状态无效。", "errors.unknown-action": "不支持的术语操作。", "errors.invalid-session": "缺少会话标识。", "errors.session-mismatch": "不能操作其他会话的术语库。", "errors.invalid-request": "术语请求格式无效。", "errors.operation-failed": "术语操作失败，请重试。", "errors.no-project": "当前会话没有工作区，无法使用项目级术语。", "errors.unknown-scope": "术语作用域无效。", "errors.invalid-permission": "权限设置无效。", "errors.invalid-workspace-list": "工作区列表无效，已跳过清理。", "errors.invalid-session-list": "会话列表无效，已跳过清理。", "errors.missing-approval": "该审批请求已失效。", "errors.approval-cancelled": "审批已取消。", "errors.invalid-move": "不能迁移到原层级。", "errors.unsupported-action": "该层不支持这个操作。" } }, "errorCodes": ["approval-cancelled", "conflict", "duplicate-id", "duplicate-name", "invalid-color", "invalid-expanded", "invalid-move", "invalid-name", "invalid-note", "invalid-order", "invalid-permission", "invalid-request", "invalid-restore", "invalid-selection", "invalid-session", "invalid-session-list", "invalid-workspace-list", "missing-approval", "missing-term", "no-project", "operation-failed", "session-mismatch", "unknown-action", "unknown-scope", "unsupported-action"] };
 
   // src/client/styles.css
-  var styles_default = ".st-root,\n.st-dialog,\n.st-tip,\n.st-pin {\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-root *,\n.st-dialog * {\n  box-sizing: border-box;\n}\n\n.st-root {\n  box-sizing: border-box;\n  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));\n  max-width: var(--dsh-composer-card-max-width, 748px);\n  margin: 0 auto;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 4px 8px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  overflow: hidden;\n}\n\n.st-root[data-expanded='true'] {\n  max-height: min(20vh, 160px);\n}\n\n.st-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex-shrink: 0;\n}\n\n.st-title {\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.st-count {\n  font-variant-numeric: tabular-nums;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-spacer {\n  flex: 1;\n}\n\n.st-collapsed {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  gap: 5px;\n  overflow-x: auto;\n  overflow-y: hidden;\n  white-space: nowrap;\n  max-height: 28px;\n  scrollbar-width: none;\n}\n\n.st-collapsed::-webkit-scrollbar {\n  display: none;\n}\n\n.st-grid {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-content: flex-start;\n  min-height: 0;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-root[data-expanded='true'] .st-grid {\n  flex: 1;\n}\n\n.st-chipwrap {\n  display: inline-flex;\n  flex-shrink: 0;\n  max-width: 100%;\n}\n\n.st-btn,\n.st-chip {\n  font: inherit;\n  color: inherit;\n  border: 1px solid transparent;\n  background: transparent;\n  cursor: pointer;\n  border-radius: 6px;\n  min-height: 28px;\n  padding: 3px 8px;\n  white-space: nowrap;\n}\n\n.st-btn:hover,\n.st-chip:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-chip {\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  background: var(--dsw-alias-bg-layer-2);\n  border-color: var(--dsw-alias-border-l2);\n}\n\n.st-btn:disabled,\n.st-chip:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-btn:focus-visible,\n.st-chip:focus-visible,\n.st-field:focus-visible,\n.st-tip:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-primary {\n  background: var(--dsw-alias-state-business-primary);\n  color: var(--dsw-alias-label-primary-foreground);\n}\n\n.st-primary:hover {\n  filter: brightness(0.95);\n  background: var(--dsw-alias-state-business-primary);\n}\n\n.st-danger {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-field {\n  font: inherit;\n  line-height: 1.5;\n  min-width: 0;\n  width: 100%;\n  padding: 7px 9px;\n  color: inherit;\n  background: var(--dsw-alias-bg-base);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 7px;\n}\n\n.st-search {\n  padding: 3px 8px;\n  flex-shrink: 0;\n}\n\n.st-muted {\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-status {\n  margin: 0;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  flex: 1;\n}\n\n.st-error {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-sr {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n.st-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  width: min(600px, calc(100vw - 40px));\n  height: fit-content;\n  max-height: calc(100dvh - 40px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  z-index: 100;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  opacity: 1;\n  backdrop-filter: none;\n}\n\n.st-dialog::backdrop {\n  background: transparent;\n  backdrop-filter: none;\n}\n\n.st-dialog-head {\n  position: sticky;\n  top: 0;\n  background: var(--dsw-alias-bg-layer-1);\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 14px 18px;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  z-index: 1;\n}\n\n.st-dialog h2 {\n  margin: 0;\n  font-size: 16px;\n  font-weight: 600;\n  flex: 1;\n}\n\n.st-body {\n  padding: 16px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.st-label {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  font-weight: 500;\n}\n\n.st-label textarea {\n  resize: vertical;\n  min-height: 130px;\n  white-space: pre-wrap;\n}\n\n.st-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tools {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n\n.st-tools .st-field {\n  flex: 1;\n  min-width: 150px;\n}\n\n.st-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  max-height: 45vh;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  padding: 10px 0;\n}\n\n.st-row-main {\n  flex: 1;\n  min-width: 0;\n}\n\n.st-row-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-row-note {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  max-height: 4.5em;\n  overflow: hidden;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row-actions {\n  display: flex;\n  gap: 2px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n\n.st-tip {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(360px, calc(100vw - 24px));\n  max-height: min(240px, 40vh);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 10px 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n}\n\n.st-tip:not(:popover-open) {\n  display: none;\n}\n\n.st-notice {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.st-pin {\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  padding: 4px;\n}\n\n.st-pin .st-btn {\n  min-height: 32px;\n}\n\n@media (pointer: coarse) {\n  .st-btn,\n  .st-chip {\n    min-height: 44px;\n  }\n\n  .st-collapsed {\n    max-height: 44px;\n  }\n\n  .st-field {\n    font-size: 16px;\n  }\n\n  .st-root[data-expanded='true'] {\n    gap: 2px;\n    padding-block: 2px;\n  }\n\n  .st-root[data-expanded='true'] .st-head .st-btn {\n    min-height: 28px;\n  }\n\n  .st-root[data-expanded='true'] .st-search {\n    padding-block: 2px;\n  }\n}\n\n@media (max-width: 480px) {\n  .st-row {\n    align-items: flex-start;\n    flex-wrap: wrap;\n  }\n\n  .st-row-actions {\n    width: 100%;\n    justify-content: flex-start;\n  }\n\n  .st-dialog-head,\n  .st-body {\n    padding: 12px;\n  }\n\n  .st-head {\n    gap: 2px;\n  }\n\n  .st-head .st-btn {\n    padding-inline: 5px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .st-root *,\n  .st-dialog * {\n    scroll-behavior: auto;\n  }\n}\n\n.st-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  min-width: 28px;\n  padding: 0;\n  flex-shrink: 0;\n}\n\n.st-icon-btn svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-selection-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  white-space: nowrap;\n  padding: 3px;\n  background: var(--dsw-alias-button-floating-fill);\n  border-radius: 999px;\n  box-shadow: var(--dsw-elevation-panel);\n  color: var(--dsw-alias-label-primary);\n  font: var(--dsw-font-xs-13);\n}\n\n.st-selection-actions .st-btn {\n  border-radius: 999px;\n  padding: 5px 10px;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible),\n.st-chip:hover,\n.st-chip:focus:not(:focus-visible) {\n  outline: none;\n  box-shadow: none;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible) {\n  border-color: transparent;\n}\n\n.st-dialog-wide {\n  width: min(860px, calc(100vw - 40px));\n  height: min(640px, calc(100dvh - 40px));\n  box-sizing: border-box;\n  overflow: hidden;\n}\n\n.st-dialog-wide:popover-open {\n  display: flex;\n  flex-direction: column;\n}\n\n.st-dialog-wide > .st-dialog-head {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide > .st-body {\n  flex: 1;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n}\n\n.st-dialog-wide .st-tools {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide .st-list {\n  flex: 1;\n  min-height: 0;\n  max-height: none;\n  overflow: auto;\n  margin: 0;\n}\n\n.st-dialog-wide .st-list:empty {\n  display: none;\n}\n\n.st-manager-empty {\n  flex: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  margin: 0;\n  text-align: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.55;\n}\n\n.st-drag-handle {\n  cursor: grab;\n  flex: 0 0 28px;\n  padding: 4px;\n  color: var(--dsw-alias-label-secondary);\n  align-self: center;\n}\n\n.st-drag-handle:active {\n  cursor: grabbing;\n}\n\n.st-drag-handle svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-dialog-wide::backdrop {\n  background: rgb(0 0 0 / 32%);\n}\n\n.st-icon-btn[aria-pressed='true'] {\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-state-business-primary);\n}\n\n.st-selection-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-shrink: 0;\n  margin-top: auto;\n  padding-top: 8px;\n  border-top: 1px solid var(--dsw-alias-border-l2);\n}\n\n.st-selection-count {\n  margin-right: auto;\n  color: var(--dsw-alias-label-secondary);\n  font-variant-numeric: tabular-nums;\n}\n\n.st-select-control {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  align-self: center;\n  cursor: pointer;\n}\n\n.st-select-checkbox {\n  appearance: none;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  border: 1.5px solid var(--dsw-alias-label-secondary);\n  border-radius: 50%;\n  background: transparent;\n  cursor: pointer;\n}\n\n.st-select-checkbox:checked {\n  background: var(--dsw-alias-state-business-primary);\n  border-color: var(--dsw-alias-state-business-primary);\n}\n\n.st-select-checkbox:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-select-checkbox:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-select-control svg {\n  position: absolute;\n  pointer-events: none;\n  color: var(--dsw-alias-label-primary-foreground);\n  visibility: hidden;\n}\n\n.st-select-checkbox:checked + svg {\n  visibility: visible;\n}\n\n.st-color-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 10px;\n  margin-top: 14px;\n}\n\n.st-color-label {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-color-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 30px;\n  padding: 4px 6px;\n  color: inherit;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 5px;\n  background: var(--dsw-alias-bg-layer-2, Canvas);\n  cursor: pointer;\n}\n\n.st-color-button:hover:not(:disabled),\n.st-color-button[aria-expanded='true'] {\n  border-color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-button:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-color-swatch {\n  display: block;\n  width: 30px;\n  height: 18px;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n}\n\n.st-color-chevron {\n  font-size: 11px;\n}\n\n.st-color-button:focus-visible,\n.st-color-range:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-color-default[aria-pressed='true'] {\n  border-color: var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-preview {\n  flex: 1 1 100px;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n\n.st-color-popover {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(280px, calc(100vw - 24px));\n  max-height: calc(100dvh - 24px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 10px 12px;\n  color: var(--dsw-alias-label-primary, CanvasText);\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 7px;\n  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);\n  font: inherit;\n}\n\n.st-color-popover:not(:popover-open) {\n  display: none;\n}\n\n.st-color-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.st-color-picker-head strong {\n  font-weight: 600;\n}\n\n.st-color-close {\n  min-height: 24px;\n  min-width: 24px;\n  padding: 0 4px;\n  font-size: 20px;\n  line-height: 1;\n}\n\n.st-color-sv {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 1;\n  flex-shrink: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  background-image:\n    linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);\n  touch-action: none;\n  user-select: none;\n  cursor: crosshair;\n}\n\n.st-color-sv-cursor {\n  position: absolute;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 50%;\n  box-shadow: 0 0 0 1px #000;\n  transform: translate(-50%, -50%);\n  pointer-events: none;\n}\n\n.st-color-hue-label,\n.st-color-hex-label {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-range {\n  appearance: none;\n  min-width: 0;\n  width: 100%;\n  height: 12px;\n  margin: 4px 0;\n  border: 1px solid rgb(128 128 128 / 65%);\n  border-radius: 2px;\n  cursor: pointer;\n  flex: 1;\n}\n\n.st-color-hue {\n  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);\n}\n\n.st-color-range::-webkit-slider-thumb {\n  appearance: none;\n  width: 9px;\n  height: 18px;\n  background: #fff;\n  border: 1px solid #222;\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-range::-moz-range-thumb {\n  width: 7px;\n  height: 16px;\n  background: #fff;\n  border: 1px solid #222;\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-preset-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.st-color-preset {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 100%;\n  aspect-ratio: 1;\n  padding: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 3px;\n  cursor: pointer;\n}\n\n.st-color-preset[aria-pressed='true'] {\n  box-shadow: 0 0 0 2px var(--dsw-alias-border-l1);\n}\n\n.st-color-preset:focus-visible,\n.st-color-custom:focus-visible,\n.st-color-sv:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-color-custom {\n  align-self: flex-start;\n  padding: 2px 0;\n  border: 0;\n  border-radius: 2px;\n  color: var(--dsw-alias-label-secondary);\n  background: transparent;\n  font: inherit;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.st-color-custom:hover {\n  text-decoration: underline;\n}\n\n.st-color-channels {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-color-channel {\n  display: grid;\n  grid-template-columns: 12px minmax(0, 1fr) 60px;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-number {\n  width: 60px;\n  padding: 2px 4px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex {\n  flex: 1;\n  padding: 3px 6px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex[aria-invalid='true'] {\n  border-color: var(--dsw-alias-state-error-primary);\n}\n\n.st-color-hex-error {\n  margin: 0;\n  font-size: 12px;\n  color: var(--dsw-alias-state-error-primary);\n}\n\n/* Three-level scopes: grouped dock rows, permission badge, approval cards. */\n.st-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  margin-bottom: 4px;\n}\n\n.st-group-label {\n  font-size: 11px;\n  line-height: 1.4;\n  text-align: left;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.62;\n  padding-inline-start: 2px;\n}\n\n.st-perm {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.st-perm-btn {\n  gap: 5px;\n  padding-inline: 6px;\n  white-space: nowrap;\n}\n\n.st-perm-inner {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.st-perm-dot {\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  flex: none;\n  background: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-dot[data-level='deny'] {\n  background: var(--dsw-alias-state-error-primary, #c23b3b);\n}\n\n.st-perm-dot[data-level='ask'] {\n  background: var(--dsw-alias-state-warning-primary, #c08a1e);\n}\n\n.st-perm-dot[data-level='allow'] {\n  background: var(--dsw-alias-state-success-primary, #2f8f4e);\n}\n\n.st-perm-text {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-menu {\n  position: absolute;\n  top: calc(100% + 4px);\n  right: 0;\n  z-index: 30;\n  min-width: 180px;\n  padding: 4px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);\n}\n\n.st-perm-option {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-perm-option:hover,\n.st-perm-option:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-perm-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 8px;\n}\n\n.st-perm-caption {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-choice {\n  font-size: 12px;\n}\n\n.st-perm-active {\n  outline: 1px solid var(--dsw-alias-label-primary);\n  outline-offset: -1px;\n}\n\n.st-tabs {\n  display: flex;\n  gap: 4px;\n  margin-bottom: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tab {\n  padding: 4px 10px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  cursor: pointer;\n}\n\n.st-tab-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-tab:disabled {\n  opacity: 0.5;\n  cursor: not-allowed;\n}\n\n.st-row-scope {\n  margin-inline-start: 6px;\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-shadowed {\n  margin-inline-start: 6px;\n  padding: 0 6px;\n  border-radius: 8px;\n  font-size: 11px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row[data-shadowed='true'] .st-row-main {\n  opacity: 0.72;\n}\n\n.st-approvals {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-approval {\n  padding: 8px;\n  border: 1px solid var(--dsw-alias-state-warning-primary, #c08a1e);\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n\n.st-approval-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-approval-title {\n  font-weight: 600;\n}\n\n.st-approval-action,\n.st-approval-scope {\n  font-size: 12px;\n  padding: 0 6px;\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-approval-impact {\n  margin: 6px 0;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-items {\n  list-style: none;\n  margin: 6px 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.st-approval-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.st-approval-diff {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n  margin: 6px 0;\n}\n\n.st-approval-side {\n  padding: 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  min-width: 0;\n}\n\n.st-approval-caption {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-approval-reason {\n  margin: 6px 0;\n}\n\n/* Left-nav management page. */\n.st-sidebar-page {\n  display: grid;\n  grid-template-columns: 220px minmax(0, 1fr);\n  gap: 16px;\n  height: 100%;\n  min-height: 0;\n  padding: 16px;\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-sidebar-page * {\n  box-sizing: border-box;\n}\n\n.st-sidebar-nav {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  min-height: 0;\n}\n\n.st-sidebar-title {\n  margin: 0 0 8px;\n  font-size: 16px;\n}\n\n.st-sidebar-subtitle {\n  margin: 12px 0 4px;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-sidebar-item:hover,\n.st-sidebar-item:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-sidebar-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-sidebar-item-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.st-sidebar-item-count {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-main {\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  min-width: 0;\n  overflow-y: auto;\n}\n\n.st-sidebar-head {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.st-sidebar-head-title h2 {\n  margin: 0;\n  font-size: 16px;\n}\n\n.st-sidebar-hint {\n  margin-top: auto;\n}\n\n.st-select {\n  appearance: auto;\n}\n\n@media (max-width: 720px) {\n  .st-sidebar-page {\n    grid-template-columns: 1fr;\n    height: auto;\n  }\n\n  .st-approval-diff {\n    grid-template-columns: 1fr;\n  }\n}\n\n@media (pointer: coarse) {\n  .st-color-palette {\n    width: min(320px, calc(100vw - 24px));\n  }\n\n  .st-color-button,\n  .st-color-close,\n  .st-color-custom {\n    min-height: 44px;\n    min-width: 44px;\n  }\n\n  .st-color-range {\n    height: 20px;\n    margin-block: 12px;\n  }\n\n  .st-color-number,\n  .st-color-hex {\n    min-height: 36px;\n    font-size: 16px;\n  }\n}\n";
+  var styles_default = ".st-root,\n.st-dialog,\n.st-tip,\n.st-pin {\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-root *,\n.st-dialog * {\n  box-sizing: border-box;\n}\n\n.st-root {\n  box-sizing: border-box;\n  flex: none;\n  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));\n  max-width: var(--dsh-composer-card-max-width, 748px);\n  margin: 0 auto;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 4px 8px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  overflow: visible;\n}\n\n.st-root[data-expanded='true'] {\n  max-height: min(20vh, 160px);\n}\n\n.st-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex-shrink: 0;\n}\n\n.st-title {\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.st-count {\n  font-variant-numeric: tabular-nums;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-spacer {\n  flex: 1;\n}\n\n.st-collapsed {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  gap: 5px;\n  overflow-x: auto;\n  overflow-y: hidden;\n  white-space: nowrap;\n  max-height: 28px;\n  scrollbar-width: none;\n}\n\n.st-collapsed::-webkit-scrollbar {\n  display: none;\n}\n\n.st-grid {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-content: flex-start;\n  min-height: 0;\n}\n\n.st-chipwrap {\n  display: inline-flex;\n  flex-shrink: 0;\n  max-width: 100%;\n}\n\n.st-btn,\n.st-chip {\n  font: inherit;\n  color: inherit;\n  border: 1px solid transparent;\n  background: transparent;\n  cursor: pointer;\n  border-radius: 6px;\n  min-height: 28px;\n  padding: 3px 8px;\n  white-space: nowrap;\n}\n\n.st-btn:hover,\n.st-chip:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-chip {\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  background: var(--dsw-alias-bg-layer-2);\n  border-color: var(--dsw-alias-border-l2);\n}\n\n.st-btn:disabled,\n.st-chip:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n:is(\n  .st-root,\n  .st-dialog,\n  .st-sidebar-page,\n  .st-tip,\n  .st-pin,\n  .st-color-popover,\n  .st-selection-actions\n),\n:is(\n    .st-root,\n    .st-dialog,\n    .st-sidebar-page,\n    .st-tip,\n    .st-pin,\n    .st-color-popover,\n    .st-selection-actions\n  )\n  :is(button, input, textarea, select, [tabindex]):focus {\n  outline: none;\n}\n\n.st-btn:focus-visible,\n.st-chip:focus-visible,\n.st-tip:focus-visible,\n.st-tab:focus-visible,\n.st-sidebar-item:focus-visible,\n.st-perm-option:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary, #4d6bfe);\n  outline-offset: 1px;\n}\n\n.st-field:focus,\n.st-field:focus-visible {\n  outline: none;\n  border-color: var(--dsw-alias-state-business-primary, #4d6bfe);\n}\n\n.st-primary {\n  background: var(--dsw-alias-state-business-primary);\n  color: var(--dsw-alias-label-primary-foreground);\n}\n\n.st-primary:hover {\n  filter: brightness(0.95);\n  background: var(--dsw-alias-state-business-primary);\n}\n\n.st-danger {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-field {\n  font: inherit;\n  line-height: 1.5;\n  min-width: 0;\n  width: 100%;\n  padding: 7px 9px;\n  color: inherit;\n  background: var(--dsw-alias-bg-base);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 7px;\n}\n\n.st-search {\n  padding: 3px 8px;\n  flex-shrink: 0;\n}\n\n.st-muted {\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-status {\n  margin: 0;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  flex: 1;\n}\n\n.st-error {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-sr {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n.st-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  width: min(600px, calc(100vw - 40px));\n  height: fit-content;\n  max-height: calc(100dvh - 40px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  z-index: 100;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  opacity: 1;\n  backdrop-filter: none;\n}\n\n.st-dialog::backdrop {\n  background: transparent;\n  backdrop-filter: none;\n}\n\n.st-dialog-head {\n  position: sticky;\n  top: 0;\n  background: var(--dsw-alias-bg-layer-1);\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 14px 18px;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  z-index: 1;\n}\n\n.st-dialog h2 {\n  margin: 0;\n  font-size: 16px;\n  font-weight: 600;\n  flex: 1;\n}\n\n.st-body {\n  padding: 16px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.st-label {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  font-weight: 500;\n}\n\n.st-label textarea {\n  resize: vertical;\n  min-height: 130px;\n  white-space: pre-wrap;\n}\n\n.st-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tools {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n\n.st-tools .st-field {\n  flex: 1;\n  min-width: 150px;\n}\n\n.st-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  max-height: 45vh;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  padding: 10px 0;\n}\n\n.st-row-main {\n  flex: 1;\n  min-width: 0;\n}\n\n.st-row-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-row-note {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  max-height: 4.5em;\n  overflow: hidden;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row-actions {\n  display: flex;\n  gap: 2px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n\n.st-tip {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(360px, calc(100vw - 24px));\n  max-height: min(240px, 40vh);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 10px 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n}\n\n.st-tip:not(:popover-open) {\n  display: none;\n}\n\n.st-notice {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.st-pin {\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  padding: 4px;\n}\n\n.st-pin .st-btn {\n  min-height: 32px;\n}\n\n@media (pointer: coarse) {\n  .st-btn,\n  .st-chip {\n    min-height: 44px;\n  }\n\n  .st-collapsed {\n    max-height: 44px;\n  }\n\n  .st-field {\n    font-size: 16px;\n  }\n\n  .st-root[data-expanded='true'] {\n    gap: 2px;\n    padding-block: 2px;\n  }\n\n  .st-root[data-expanded='true'] .st-head .st-btn {\n    min-height: 28px;\n  }\n\n  .st-root[data-expanded='true'] .st-search {\n    padding-block: 2px;\n  }\n}\n\n@media (max-width: 480px) {\n  .st-row {\n    align-items: flex-start;\n    flex-wrap: wrap;\n  }\n\n  .st-row-actions {\n    width: 100%;\n    justify-content: flex-start;\n  }\n\n  .st-dialog-head,\n  .st-body {\n    padding: 12px;\n  }\n\n  .st-head {\n    gap: 2px;\n  }\n\n  .st-head .st-btn {\n    padding-inline: 5px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .st-root *,\n  .st-dialog * {\n    scroll-behavior: auto;\n  }\n}\n\n.st-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  min-width: 28px;\n  padding: 0;\n  flex-shrink: 0;\n}\n\n.st-icon-btn svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-selection-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  white-space: nowrap;\n  padding: 3px;\n  background: var(--dsw-alias-button-floating-fill);\n  border-radius: 999px;\n  box-shadow: var(--dsw-elevation-panel);\n  color: var(--dsw-alias-label-primary);\n  font: var(--dsw-font-xs-13);\n}\n\n.st-selection-actions .st-btn {\n  border-radius: 999px;\n  padding: 5px 10px;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible),\n.st-chip:hover,\n.st-chip:focus:not(:focus-visible) {\n  outline: none;\n  box-shadow: none;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible) {\n  border-color: transparent;\n}\n\n.st-dialog-wide {\n  width: min(860px, calc(100vw - 40px));\n  height: min(640px, calc(100dvh - 40px));\n  box-sizing: border-box;\n  overflow: hidden;\n}\n\n.st-dialog-wide:popover-open {\n  display: flex;\n  flex-direction: column;\n}\n\n.st-dialog-wide > .st-dialog-head {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide > .st-body {\n  flex: 1;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n}\n\n.st-dialog-wide .st-tools {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide .st-list {\n  flex: 1;\n  min-height: 0;\n  max-height: none;\n  overflow: auto;\n  margin: 0;\n}\n\n.st-dialog-wide .st-list:empty {\n  display: none;\n}\n\n.st-manager-empty {\n  flex: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  margin: 0;\n  text-align: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.55;\n}\n\n.st-drag-handle {\n  cursor: grab;\n  flex: 0 0 28px;\n  padding: 4px;\n  color: var(--dsw-alias-label-secondary);\n  align-self: center;\n}\n\n.st-drag-handle:active {\n  cursor: grabbing;\n}\n\n.st-drag-handle svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-dialog-wide::backdrop {\n  background: rgb(0 0 0 / 32%);\n}\n\n.st-icon-btn[aria-pressed='true'] {\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-state-business-primary);\n}\n\n.st-selection-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-shrink: 0;\n  margin-top: auto;\n  padding-top: 8px;\n  border-top: 1px solid var(--dsw-alias-border-l2);\n}\n\n.st-selection-count {\n  margin-right: auto;\n  color: var(--dsw-alias-label-secondary);\n  font-variant-numeric: tabular-nums;\n}\n\n.st-select-control {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  align-self: center;\n  cursor: pointer;\n}\n\n.st-select-checkbox {\n  appearance: none;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  border: 1.5px solid var(--dsw-alias-label-secondary);\n  border-radius: 50%;\n  background: transparent;\n  cursor: pointer;\n}\n\n.st-select-checkbox:checked {\n  background: var(--dsw-alias-state-business-primary);\n  border-color: var(--dsw-alias-state-business-primary);\n}\n\n.st-select-checkbox:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-select-checkbox:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-select-control svg {\n  position: absolute;\n  pointer-events: none;\n  color: var(--dsw-alias-label-primary-foreground);\n  visibility: hidden;\n}\n\n.st-select-checkbox:checked + svg {\n  visibility: visible;\n}\n\n.st-color-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 10px;\n  margin-top: 14px;\n}\n\n.st-color-label {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-color-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 30px;\n  padding: 4px 6px;\n  color: inherit;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 5px;\n  background: var(--dsw-alias-bg-layer-2, Canvas);\n  cursor: pointer;\n}\n\n.st-color-button:hover:not(:disabled),\n.st-color-button[aria-expanded='true'] {\n  border-color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-button:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-color-swatch {\n  display: block;\n  width: 30px;\n  height: 18px;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n}\n\n.st-color-chevron {\n  font-size: 11px;\n}\n\n.st-color-button:focus-visible,\n.st-color-range:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-color-default[aria-pressed='true'] {\n  border-color: var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-preview {\n  flex: 1 1 100px;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n\n.st-color-popover {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(280px, calc(100vw - 24px));\n  max-height: calc(100dvh - 24px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 10px 12px;\n  color: var(--dsw-alias-label-primary, CanvasText);\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 7px;\n  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);\n  font: inherit;\n}\n\n.st-color-popover:not(:popover-open) {\n  display: none;\n}\n\n.st-color-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.st-color-picker-head strong {\n  font-weight: 600;\n}\n\n.st-color-close {\n  min-height: 24px;\n  min-width: 24px;\n  padding: 0 4px;\n  font-size: 20px;\n  line-height: 1;\n}\n\n.st-color-sv {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 1;\n  flex-shrink: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  background-image:\n    linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);\n  touch-action: none;\n  user-select: none;\n  cursor: crosshair;\n}\n\n.st-color-sv-cursor {\n  position: absolute;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 50%;\n  box-shadow: 0 0 0 1px rgb(0 0 0 / 35%);\n  transform: translate(-50%, -50%);\n  pointer-events: none;\n}\n\n.st-color-hue-label,\n.st-color-hex-label {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-range {\n  appearance: none;\n  min-width: 0;\n  width: 100%;\n  height: 12px;\n  margin: 4px 0;\n  border: 1px solid rgb(128 128 128 / 65%);\n  border-radius: 2px;\n  cursor: pointer;\n  flex: 1;\n}\n\n.st-color-hue {\n  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);\n}\n\n.st-color-range::-webkit-slider-thumb {\n  appearance: none;\n  width: 9px;\n  height: 18px;\n  background: #fff;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-range::-moz-range-thumb {\n  width: 7px;\n  height: 16px;\n  background: #fff;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-preset-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.st-color-preset {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 100%;\n  aspect-ratio: 1;\n  padding: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 3px;\n  cursor: pointer;\n}\n\n.st-color-preset[aria-pressed='true'] {\n  box-shadow: 0 0 0 2px var(--dsw-alias-border-l1);\n}\n\n.st-color-preset:focus-visible,\n.st-color-custom:focus-visible,\n.st-color-sv:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-color-custom {\n  align-self: flex-start;\n  padding: 2px 0;\n  border: 0;\n  border-radius: 2px;\n  color: var(--dsw-alias-label-secondary);\n  background: transparent;\n  font: inherit;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.st-color-custom:hover {\n  text-decoration: underline;\n}\n\n.st-color-channels {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-color-channel {\n  display: grid;\n  grid-template-columns: 12px minmax(0, 1fr) 60px;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-number {\n  width: 60px;\n  padding: 2px 4px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex {\n  flex: 1;\n  padding: 3px 6px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex[aria-invalid='true'] {\n  border-color: var(--dsw-alias-state-error-primary);\n}\n\n.st-color-hex-error {\n  margin: 0;\n  font-size: 12px;\n  color: var(--dsw-alias-state-error-primary);\n}\n\n/* Three-level scopes: grouped dock rows, permission badge, approval cards. */\n.st-groups {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n}\n\n.st-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  margin-bottom: 4px;\n}\n\n.st-group-label {\n  font-size: 11px;\n  line-height: 1.4;\n  text-align: left;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.62;\n  padding-inline-start: 2px;\n}\n\n.st-perm {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.st-perm-btn {\n  gap: 5px;\n  padding-inline: 6px;\n  white-space: nowrap;\n}\n\n.st-perm-inner {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.st-perm-icon {\n  display: block;\n  flex: none;\n  color: currentColor;\n}\n\n.st-perm-option-label {\n  flex: 1;\n}\n\n.st-perm-check {\n  display: block;\n  flex: none;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-text {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-menu {\n  position: absolute;\n  bottom: calc(100% + 4px);\n  right: 0;\n  z-index: 30;\n  min-width: 180px;\n  padding: 4px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);\n}\n\n.st-perm-option {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-perm-option:hover,\n.st-perm-option:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-perm-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 8px;\n}\n\n.st-perm-caption {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-choice {\n  display: inline-flex;\n  align-items: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-btn.st-perm-active {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n  border-color: transparent;\n  color: var(--dsw-alias-label-primary);\n  font-weight: 600;\n}\n\n.st-btn.st-perm-active:hover {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n}\n\n.st-tabs {\n  display: flex;\n  gap: 4px;\n  margin-bottom: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tab {\n  padding: 4px 10px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  cursor: pointer;\n}\n\n.st-tab:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-tab-active {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 600;\n}\n\n.st-tab:disabled {\n  opacity: 0.5;\n  cursor: not-allowed;\n}\n\n.st-row-scope {\n  margin-inline-start: 6px;\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-shadowed {\n  margin-inline-start: 6px;\n  padding: 0 6px;\n  border-radius: 8px;\n  font-size: 11px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row[data-shadowed='true'] .st-row-main {\n  opacity: 0.72;\n}\n\n.st-approvals {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-approval {\n  padding: 8px;\n  border: 1px solid var(--dsw-alias-state-warning-primary, #c08a1e);\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n\n.st-approval-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-approval-title {\n  font-weight: 600;\n}\n\n.st-approval-action,\n.st-approval-scope {\n  font-size: 12px;\n  padding: 0 6px;\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-approval-impact {\n  margin: 6px 0;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-items {\n  list-style: none;\n  margin: 6px 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.st-approval-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.st-approval-diff {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n  margin: 6px 0;\n}\n\n.st-approval-side {\n  padding: 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  min-width: 0;\n}\n\n.st-approval-caption {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-approval-reason {\n  margin: 6px 0;\n}\n\n/* Left-nav management page. */\n.st-sidebar-page {\n  display: grid;\n  grid-template-columns: 220px minmax(0, 1fr);\n  gap: 16px;\n  height: 100%;\n  min-height: 0;\n  padding: 16px;\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-sidebar-page * {\n  box-sizing: border-box;\n}\n\n.st-sidebar-nav {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  min-height: 0;\n}\n\n.st-sidebar-title {\n  margin: 0 0 8px;\n  font-size: 16px;\n}\n\n.st-sidebar-subtitle {\n  margin: 12px 0 4px;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-sidebar-item:hover,\n.st-sidebar-item:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-sidebar-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-sidebar-item-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.st-sidebar-item-count {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-main {\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  min-width: 0;\n  overflow-y: auto;\n}\n\n.st-sidebar-head {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.st-sidebar-head-title h2 {\n  margin: 0;\n  font-size: 16px;\n}\n\n.st-sidebar-hint {\n  margin-top: auto;\n}\n\n.st-select {\n  appearance: auto;\n}\n\n@media (max-width: 720px) {\n  .st-sidebar-page {\n    grid-template-columns: 1fr;\n    height: auto;\n  }\n\n  .st-approval-diff {\n    grid-template-columns: 1fr;\n  }\n}\n\n@media (pointer: coarse) {\n  .st-color-palette {\n    width: min(320px, calc(100vw - 24px));\n  }\n\n  .st-color-button,\n  .st-color-close,\n  .st-color-custom {\n    min-height: 44px;\n    min-width: 44px;\n  }\n\n  .st-color-range {\n    height: 20px;\n    margin-block: 12px;\n  }\n\n  .st-color-number,\n  .st-color-hex {\n    min-height: 36px;\n    font-size: 16px;\n  }\n}\n";
 
   // src/client.js
   window.__ModuleLoader__.load({

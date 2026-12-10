@@ -14,10 +14,23 @@ const PERMISSION_LABEL = {
  */
 export function createSidebar({ React, ui }) {
   const { createElement: h, useEffect, useRef, useState } = React;
-  const { button, iconButton, Modal, errorText } = ui;
+  const { button, iconButton, permissionIcon, Modal, errorText } = ui;
   const ColorField = createColorField(React);
 
-  function Editor({ scope, projectId, term, revision, request, sessionId, onClose, t }) {
+  function Editor({
+    scope,
+    projectId,
+    workspaces,
+    term,
+    revision,
+    request,
+    sessionId,
+    onSaved,
+    onClose,
+    t,
+  }) {
+    const initialTarget = scope === 'global' ? 'global' : projectId;
+    const [target, setTarget] = useState(initialTarget);
     const [name, setName] = useState(term?.name ?? '');
     const [note, setNote] = useState(term?.note ?? '');
     const [color, setColor] = useState(term?.color ?? null);
@@ -34,22 +47,34 @@ export function createSidebar({ React, ui }) {
         nameRef.current?.focus();
         return;
       }
+      const targetScope = target === 'global' ? 'global' : 'project';
+      const targetProjectId = target === 'global' ? undefined : target;
+      const sameLibrary = target === initialTarget;
       setBusy(true);
       const payload = term
         ? {
             scope,
             projectId,
+            targetScope,
+            ...(targetProjectId !== undefined ? { targetProjectId } : {}),
             id: term.id,
             expectedVersion: term.version,
             name: clean,
             note,
             color,
-            expectedRevision: revision,
+            ...(sameLibrary ? { expectedRevision: revision } : {}),
           }
-        : { scope, projectId, name: clean, note, color, expectedRevision: revision };
+        : {
+            scope: targetScope,
+            ...(targetProjectId !== undefined ? { projectId: targetProjectId } : {}),
+            name: clean,
+            note,
+            color,
+            ...(sameLibrary ? { expectedRevision: revision } : {}),
+          };
       const result = await request(sessionId, term ? 'update' : 'create', payload);
       setBusy(false);
-      if (result?.ok) onClose();
+      if (result?.ok) await onSaved();
       else setError({ code: result?.code ?? 'failed' });
     }
 
@@ -62,6 +87,31 @@ export function createSidebar({ React, ui }) {
         h(
           'div',
           { className: 'st-body', style: { padding: 0 } },
+          h(
+            'label',
+            { className: 'st-label' },
+            t('scopes'),
+            h(
+              'select',
+              {
+                className: 'st-field st-select',
+                value: target,
+                disabled: busy,
+                onChange: (event) => {
+                  setTarget(event.target.value);
+                  setError(null);
+                },
+              },
+              h('option', { value: 'global' }, t('sidebarGlobal')),
+              workspaces.map((workspace) =>
+                h(
+                  'option',
+                  { key: workspace.projectId, value: workspace.projectId },
+                  workspace.title || workspace.directory,
+                ),
+              ),
+            ),
+          ),
           h(
             'label',
             { className: 'st-label' },
@@ -108,7 +158,7 @@ export function createSidebar({ React, ui }) {
     );
   }
 
-  function Page({ sessionId, request, t }) {
+  function Page({ sessionId, request, onChanged, t }) {
     const [workspaces, setWorkspaces] = useState([]);
     const [selected, setSelected] = useState('global');
     const [data, setData] = useState(null);
@@ -132,13 +182,13 @@ export function createSidebar({ React, ui }) {
       if (result?.ok) setWorkspaces(Array.isArray(result.workspaces) ? result.workspaces : []);
     }
 
-    async function loadSelected() {
-      setLoading(true);
+    async function loadSelected({ silent = false } = {}) {
+      if (!silent) setLoading(true);
       const result =
         selected === 'global'
           ? await request(sessionId, 'get', {})
           : await request(sessionId, 'getWorkspace', { projectId });
-      setLoading(false);
+      if (!silent) setLoading(false);
       if (result?.ok) {
         setData(result.state);
         // A scoped write compares against the target library's own revision,
@@ -149,7 +199,7 @@ export function createSidebar({ React, ui }) {
             : (result.state?.project?.revision ?? 0),
         );
         setError(null);
-      } else setError({ code: result?.code ?? 'failed' });
+      } else if (!silent) setError({ code: result?.code ?? 'failed' });
     }
 
     useEffect(() => {
@@ -162,17 +212,18 @@ export function createSidebar({ React, ui }) {
     // is visible so permissions and terms stay in step with the conversation.
     useEffect(() => {
       const timer = setInterval(() => {
-        if (document.visibilityState === 'visible') {
+        if (document.visibilityState === 'visible' && !busy && !editor) {
           void loadList();
-          void loadSelected();
+          void loadSelected({ silent: true });
         }
       }, 3000);
       return () => clearInterval(timer);
-    }, [selected, sessionId]);
+    }, [selected, sessionId, busy, editor]);
 
     async function refreshAll() {
       await loadList();
-      await loadSelected();
+      await loadSelected({ silent: true });
+      onChanged?.();
     }
 
     async function persist(action, payload, options = {}) {
@@ -198,8 +249,10 @@ export function createSidebar({ React, ui }) {
       setBusy(true);
       const result = await request(sessionId, 'setPermission', { projectId, permission: level });
       setBusy(false);
-      if (result?.ok) await loadSelected();
-      else setError({ code: result?.code ?? 'failed' });
+      if (result?.ok) {
+        await loadSelected({ silent: true });
+        onChanged?.();
+      } else setError({ code: result?.code ?? 'failed' });
     }
 
     async function confirmDelete() {
@@ -208,11 +261,11 @@ export function createSidebar({ React, ui }) {
         if (await persist('clear', {})) setPendingDelete(null);
         return;
       }
-      if (await persist('delete', { id: pendingDelete.id })) setPendingDelete(null);
+      if (await persist('delete', { id: pendingDelete.term.id })) setPendingDelete(null);
     }
 
     async function move(term, direction) {
-      if (busy || selected === 'global') return;
+      if (busy) return;
       const ids = terms.map((item) => item.id);
       const from = ids.indexOf(term.id);
       const to = from + direction;
@@ -301,11 +354,21 @@ export function createSidebar({ React, ui }) {
               { className: 'st-perm-row', role: 'group', 'aria-label': t('permissionBadge') },
               h('span', { className: 'st-perm-caption' }, t('permissionBadge')),
               ['deny', 'ask', 'allow'].map((level) =>
-                button(t(PERMISSION_LABEL[level]), () => void setPermission(level), {
-                  className: `st-btn st-perm-choice${permission === level ? ' st-perm-active' : ''}`,
-                  disabled: busy || loading,
-                  'aria-pressed': permission === level,
-                }),
+                button(
+                  h(
+                    'span',
+                    { className: 'st-perm-inner' },
+                    permissionIcon(level, 15),
+                    t(PERMISSION_LABEL[level]),
+                  ),
+                  () => void setPermission(level),
+                  {
+                    key: level,
+                    className: `st-btn st-perm-choice${permission === level ? ' st-perm-active' : ''}`,
+                    disabled: busy || loading,
+                    'aria-pressed': permission === level,
+                  },
+                ),
               ),
             ),
         error ? h('p', { className: 'st-error', role: 'alert' }, errorText(error, t)) : null,
@@ -330,34 +393,30 @@ export function createSidebar({ React, ui }) {
               h(
                 'div',
                 { className: 'st-row-actions' },
-                selected === 'global'
-                  ? null
-                  : h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'st-btn st-icon-btn',
-                        title: t('drag'),
-                        disabled: busy,
-                        onClick: () => void move(term, -1),
-                        'aria-label': `${t('drag')} ${term.name} ↑`,
-                      },
-                      '↑',
-                    ),
-                selected === 'global'
-                  ? null
-                  : h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'st-btn st-icon-btn',
-                        title: t('drag'),
-                        disabled: busy,
-                        onClick: () => void move(term, 1),
-                        'aria-label': `${t('drag')} ${term.name} ↓`,
-                      },
-                      '↓',
-                    ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'st-btn st-icon-btn',
+                    title: t('drag'),
+                    disabled: busy,
+                    onClick: () => void move(term, -1),
+                    'aria-label': `${t('drag')} ${term.name} ↑`,
+                  },
+                  '↑',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'st-btn st-icon-btn',
+                    title: t('drag'),
+                    disabled: busy,
+                    onClick: () => void move(term, 1),
+                    'aria-label': `${t('drag')} ${term.name} ↓`,
+                  },
+                  '↓',
+                ),
                 iconButton('edit', t('edit'), () => setEditor({ term }), { disabled: busy }),
                 iconButton('remove', t('remove'), () => setPendingDelete({ term }), {
                   disabled: busy,
@@ -381,13 +440,21 @@ export function createSidebar({ React, ui }) {
       ),
       editor
         ? h(Editor, {
+            key: editor.term
+              ? `term:${scope}:${editor.term.id}`
+              : `new:${scope}:${projectId ?? ''}`,
             scope,
             projectId,
+            workspaces,
             term: editor.term,
             revision,
             request,
             sessionId,
             t,
+            onSaved: async () => {
+              setEditor(null);
+              await refreshAll();
+            },
             onClose: () => setEditor(null),
           })
         : null,
@@ -404,9 +471,11 @@ export function createSidebar({ React, ui }) {
               null,
               t(pendingDelete === 'clear' ? 'clearScopeDetail' : 'deleteSelectedDetail'),
             ),
-            pendingDelete !== 'clear' && selected !== 'global'
-              ? h('p', { className: 'st-approval-impact' }, t('impactProject'))
-              : null,
+            h(
+              'p',
+              { className: 'st-approval-impact' },
+              t(selected === 'global' ? 'impactGlobal' : 'impactProject'),
+            ),
             h(
               'div',
               { className: 'st-actions' },
@@ -424,8 +493,8 @@ export function createSidebar({ React, ui }) {
     );
   }
 
-  return function SidebarEntry({ sessionId, request, t }) {
+  return function SidebarEntry({ sessionId, request, onChanged, t }) {
     if (!sessionId) return h('p', { className: 'st-muted' }, t('sidebarSelectHint'));
-    return h(Page, { sessionId, request, t });
+    return h(Page, { sessionId, request, onChanged, t });
   };
 }

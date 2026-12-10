@@ -18,7 +18,7 @@ const PERMISSION_LABEL = {
 export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInput }) {
   const h = React.createElement;
   const { useEffect, useId, useRef, useState } = React;
-  const { button, iconButton, Modal, errorText } = ui;
+  const { button, iconButton, permissionIcon, checkIcon, Modal, errorText } = ui;
   const ApprovalList = createApprovalCards({ React, ui });
 
   function TermChip({ term, scope, store, busy, onInsert, onContext, t }) {
@@ -138,7 +138,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
         h(
           'span',
           { className: 'st-perm-inner' },
-          h('span', { className: 'st-perm-dot', 'data-level': current }),
+          permissionIcon(current, 15),
           h('span', { className: 'st-perm-text' }, t(PERMISSION_LABEL[current])),
         ),
         () => setOpen((value) => !value),
@@ -166,8 +166,9 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
                   className: 'st-perm-option',
                   onClick: () => choose(level),
                 },
-                h('span', { className: 'st-perm-dot', 'data-level': level }),
-                t(PERMISSION_LABEL[level]),
+                permissionIcon(level, 15),
+                h('span', { className: 'st-perm-option-label' }, t(PERMISSION_LABEL[level])),
+                current === level ? checkIcon() : null,
               ),
             ),
           )
@@ -264,6 +265,9 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
           )
         : h('span', { className: 'st-status', role: 'status' }, t('loading'));
     const groups = data?.groups ?? { session: [], project: [], global: [] };
+    const hasMatches = ['session', 'project', 'global'].some((scope) =>
+      (groups[scope] ?? []).some((term) => matches(term, query)),
+    );
 
     return h(
       React.Fragment,
@@ -338,17 +342,21 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
                 value: query,
                 onChange: (event) => setQuery(event.target.value),
               }),
-              ['session', 'project', 'global'].map((scope) =>
-                h(Group, {
-                  key: scope,
-                  scope,
-                  terms: groups[scope] ?? [],
-                  query,
-                  chipFor,
-                  t,
-                }),
+              h(
+                'div',
+                { className: 'st-groups' },
+                ['session', 'project', 'global'].map((scope) =>
+                  h(Group, {
+                    key: scope,
+                    scope,
+                    terms: groups[scope] ?? [],
+                    query,
+                    chipFor,
+                    t,
+                  }),
+                ),
+                query && !hasMatches ? h('span', { className: 'st-muted' }, t('noResults')) : null,
               ),
-              h('span', { className: 'st-muted' }, query ? t('noResults') : null),
             )
           : null,
         state.error && (expanded || data)

@@ -17,7 +17,10 @@ const schema = (validate = () => true) => ({
 });
 export const z = {
   string: () => schema(value => typeof value === 'string'),
-  number: () => schema(), boolean: () => schema(), record: () => schema(), unknown: () => schema(),
+  number: () => schema(),
+  boolean: () => schema(value => typeof value === 'boolean'),
+  record: () => schema(),
+  unknown: () => schema(),
   array: item => schema(value => {
     if (!Array.isArray(value)) return false;
     try { for (const entry of value) item.parse(entry); return true; } catch { return false; }
@@ -196,8 +199,22 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
   const ctx = new Proxy(
     {
       storageDomain: {
-        async open() {
-          return { table: (name) => tables[name], close() {} };
+        async open(domain) {
+          return {
+            table: (name) => {
+              const raw = tables[name];
+              const tableSchema = domain?.tables?.[name];
+              if (!tableSchema) return raw;
+              return {
+                ...raw,
+                async put(key, value) {
+                  tableSchema.parse(value);
+                  return raw.put(key, value);
+                },
+              };
+            },
+            close() {},
+          };
         },
       },
       effect() {},

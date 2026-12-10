@@ -100,6 +100,38 @@ registerHooks({
       schemas.map((schema) => schema.name),
       ['session_terms_lookup'],
     );
+    // Permission switches dynamically register and unregister write tools with real dsh-tools.
+    assert.equal((await command(ctx, a.agent, 'setPermission', { permission: 'ask' })).ok, true);
+    assert.deepEqual(
+      ctx.tools.schemas(a.agent).map((schema) => schema.name),
+      [
+        'session_terms_lookup',
+        'session_terms_create',
+        'session_terms_update',
+        'session_terms_delete',
+      ],
+    );
+    assert.equal((await command(ctx, a.agent, 'setPermission', { permission: 'allow' })).ok, true);
+    assert.equal(ctx.tools.schemas(a.agent).length, 4);
+    assert.equal((await command(ctx, a.agent, 'setPermission', { permission: 'deny' })).ok, true);
+    assert.deepEqual(
+      ctx.tools.schemas(a.agent).map((schema) => schema.name),
+      ['session_terms_lookup'],
+    );
+    // Cross-scope move into session must preserve expanded: true against real storageDomain Zod validation.
+    const globalCreated = await command(ctx, a.agent, 'create', {
+      scope: 'global',
+      name: '全局迁入',
+      note: '跨层保留展开状态',
+    });
+    assert.equal(globalCreated.ok, true);
+    const moved = await command(ctx, a.agent, 'move', {
+      fromScope: 'global',
+      toScope: 'session',
+      id: globalCreated.state.global.terms[0].id,
+    });
+    assert.equal(moved.ok, true);
+    assert.equal(moved.state.expanded, true);
     const before = requests.length;
     a.agent.followup(
       createUserMessage({
@@ -128,6 +160,7 @@ registerHooks({
     assert.equal(state.terms[0].name, '灯塔');
     assert.equal(state.terms[0].note, '登录服务重构项目的代称');
     assert.equal(state.terms[0].color, '#2868b4');
+    assert.equal(state.terms[1].name, '全局迁入');
     assert.equal(state.expanded, true);
     const fork = await makeAgent(ctx, 'fork-new-session');
     assert.equal((await command(ctx, fork.agent, 'get')).state.terms.length, 0);

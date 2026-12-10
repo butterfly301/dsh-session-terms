@@ -36,6 +36,7 @@ export function createTermEditor({ React, useTerms, ui }) {
     initialName = '',
     underlying = null,
     defaultScope,
+    onEditTerm,
     onClose,
     t,
   }) {
@@ -59,14 +60,19 @@ export function createTermEditor({ React, useTerms, ui }) {
     const missing = Boolean(entry && data && !latest);
     const conflict = Boolean(entry && latest && latest.version !== entry.version);
     const busy = state.busy || state.loading;
+    const initialLower = underlying?.term
+      ? { ...underlying.term, scope: underlying.scope ?? underlying.term.scope }
+      : underlying;
     const lower =
-      !entry && underlying
-        ? underlying
-        : entry === null && data
-          ? data.all.find(
-              (item) => item.scope !== 'session' && item.name === name && !item.shadowedBy,
-            )
-          : null;
+      !entry && scope === 'session'
+        ? initialLower && (!name.trim() || name.trim() === initialLower.name)
+          ? initialLower
+          : data
+            ? (data.all.find(
+                (item) => item.scope !== 'session' && item.name === name.trim() && !item.shadowedBy,
+              ) ?? null)
+            : null
+        : null;
 
     function close() {
       if (!store.getSnapshot().busy) onClose();
@@ -95,7 +101,9 @@ export function createTermEditor({ React, useTerms, ui }) {
 
     function editOriginal() {
       if (!lower) return;
-      store.openEditor({ term: { ...lower, scope: lower.scope } });
+      const target = { ...lower, scope: lower.scope };
+      if (onEditTerm) onEditTerm(target);
+      else store.openEditor({ term: target });
     }
 
     async function save(event) {
@@ -109,7 +117,8 @@ export function createTermEditor({ React, useTerms, ui }) {
         return;
       }
       if (scope === 'project' && !snapshot.data.project) {
-        setInvalid(true);
+        setNotice(false);
+        store.setError({ code: 'no-project' });
         return;
       }
       if (entry) {
@@ -118,28 +127,28 @@ export function createTermEditor({ React, useTerms, ui }) {
         );
         if (!current || current.version !== entry.version) return;
       }
-      const duplicate = termsOfScope(snapshot.data, scope).find(
-        (item) => item.name === clean && item.id !== entry?.id,
-      );
-      if (duplicate) {
-        setEntry({ ...duplicate, scope });
-        setScope(scope);
-        setName(duplicate.name);
-        setNote(duplicate.note);
-        setColor(duplicate.color ?? null);
-        setNotice(true);
-        setInvalid(false);
-        noteRef.current?.focus();
-        return;
-      }
       if (entry && scope !== entryScope) {
         const targetDuplicate = termsOfScope(snapshot.data, scope).find(
           (item) => item.name === clean,
         );
         if (targetDuplicate) {
-          setInvalid(true);
           setNotice(false);
           store.setError({ code: 'duplicate-name' });
+          return;
+        }
+      } else {
+        const duplicate = termsOfScope(snapshot.data, scope).find(
+          (item) => item.name === clean && item.id !== entry?.id,
+        );
+        if (duplicate) {
+          setEntry({ ...duplicate, scope });
+          setScope(scope);
+          setName(duplicate.name);
+          setNote(duplicate.note);
+          setColor(duplicate.color ?? null);
+          setNotice(true);
+          setInvalid(false);
+          noteRef.current?.focus();
           return;
         }
       }

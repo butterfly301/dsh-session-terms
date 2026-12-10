@@ -41,7 +41,7 @@ export function renderTerm(term) {
  * @returns the compact context entry.
  */
 export function renderContext(term) {
-  return term.note ? `${term.name}\n${term.note}` : term.name;
+  return term.note ? `${term.name}: ${term.note}` : term.name;
 }
 
 export function matchTerms(text, terms) {

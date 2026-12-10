@@ -17,8 +17,7 @@ export function installContextGate(agent, getTerms) {
   const makeMessage = (term) => ({
     id: randomUUID(),
     role: 'user',
-    // The term id lives here, outside the model-facing content.
-    source: { kind: SOURCE_KIND, termId: term.id },
+    source: { kind: SOURCE_KIND },
     content: [{ type: 'text', text: entryText(term) }],
   });
   const textOf = (message) =>
@@ -41,10 +40,19 @@ export function installContextGate(agent, getTerms) {
     }
   };
   const sameEntry = (entry, term) => entry.name === term.name && entry.note === term.note;
+  const matchesPrefix = (text, name) =>
+    text === name || text.startsWith(`${name}: `) || text.startsWith(`${name}\n`);
+  const belongsToTerm = (text, term, allTerms) => {
+    let best = '';
+    for (const candidate of [term.name, ...(allTerms ?? []).map((item) => item.name)]) {
+      if (candidate.length > best.length && matchesPrefix(text, candidate)) best = candidate;
+    }
+    return best === term.name;
+  };
   // Whether the current version of one term is already present in the effective
   // context. Compare the latest entry for this term so reverting a note also
   // supersedes newer context, without exposing revision metadata to the model.
-  const hasTerm = (messages, term) => {
+  const hasTerm = (messages, term, allTerms) => {
     const text = entryText(term);
     const lookupCalls = new Set(
       messages.flatMap((message) =>
@@ -57,14 +65,14 @@ export function installContextGate(agent, getTerms) {
     );
     for (const message of messages.toReversed()) {
       if (message.source?.kind === SOURCE_KIND) {
-        const owned = message.source.termId;
-        if (owned !== undefined) {
-          if (owned !== term.id) continue;
-          return textOf(message) === text;
+        const raw = textOf(message);
+        const entry = entryOf(raw);
+        if (entry !== undefined) {
+          if (entry.name !== term.name) continue;
+          return sameEntry(entry, term);
         }
-        const entry = entryOf(textOf(message));
-        if (entry?.id !== term.id) continue;
-        return sameEntry(entry, term);
+        if (!belongsToTerm(raw, term, allTerms)) continue;
+        return raw === text;
       }
       const queried =
         message.role === 'tool' && !message.isError && lookupCalls.has(message.toolCallId);
@@ -72,7 +80,7 @@ export function installContextGate(agent, getTerms) {
       for (const block of message.content.toReversed()) {
         if (block.type !== 'text') continue;
         const entry = entryOf(block.text);
-        if (entry?.id !== term.id) continue;
+        if (entry?.name !== term.name) continue;
         return sameEntry(entry, term);
       }
     }
@@ -99,8 +107,9 @@ export function installContextGate(agent, getTerms) {
       pending.clear();
       const existing = agent.session.deriveMessages();
       const additions = [];
+      const allTerms = getTerms();
       for (const term of stepTerms) {
-        if (hasTerm(existing, term)) continue;
+        if (hasTerm(existing, term, allTerms)) continue;
         const message = makeMessage(term);
         pending.set(message.id, term.id);
         additions.push(message);
@@ -152,11 +161,12 @@ export function installContextGate(agent, getTerms) {
           return '';
         state.checks++;
         const messages = agent.session.deriveMessages();
+        const allTerms = getTerms();
         for (const term of stepTerms) {
           if ([...pending.values()].includes(term.id)) continue;
           // Only an intact, plugin-sourced entry counts; summaries and user
           // copies do not prove presence.
-          if (hasTerm(messages, term)) continue;
+          if (hasTerm(messages, term, allTerms)) continue;
           agent.session.append('user/message', makeMessage(term), { surfaceOp: 'append' });
         }
         return '';

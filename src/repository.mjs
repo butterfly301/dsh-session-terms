@@ -18,7 +18,7 @@ import { isTermColor } from './color.mjs';
 
 export const GLOBAL_KEY = 'global:default';
 export const PERMISSION_LEVELS = ['deny', 'ask', 'allow'];
-const LAYER_RANK = { globals: 0, projects: 1, sessions: 2 };
+const LAYER_RANK = { globals: 0, projects: 1, sessions: 2, settings: 3 };
 
 function readRecord(table, key, fallback) {
   const record = table.get(recordKey(key));
@@ -62,7 +62,7 @@ function createLockSet() {
   }
   return async function withLocks(ids, run) {
     const unique = [...new Set(ids)].sort(
-      (a, b) => LAYER_RANK[a.split(':')[0]] - LAYER_RANK[b.split(':')[0]],
+      (a, b) => LAYER_RANK[a.split(':')[0]] - LAYER_RANK[b.split(':')[0]] || a.localeCompare(b),
     );
     const releases = [];
     try {
@@ -166,6 +166,7 @@ export function createScopedTermsRepository({ sessions, projects, globals, setti
 
   /** Read one workspace library and its permission for the sidebar. */
   function workspaceSnapshot(projectId) {
+    if (!projectId) throw new TermsError('no-project');
     const project = readLibrary(projects, `project:${projectId}`);
     const permission = readSettings(settings, `project:${projectId}`);
     return {
@@ -264,11 +265,12 @@ export function createScopedTermsRepository({ sessions, projects, globals, setti
             ? (term.color ?? null)
             : payload.color === null
               ? null
-              : payload.color,
+              : payload.color.toLowerCase(),
         version: term.version + 1,
         order: target.terms.length,
       };
       const nextTarget = {
+        ...target,
         revision: target.revision + 1,
         terms: [...target.terms, moved],
       };
@@ -286,12 +288,21 @@ export function createScopedTermsRepository({ sessions, projects, globals, setti
   }
 
   async function updateTerm(context, scope, payload) {
-    if (payload.targetScope && payload.targetScope !== scope) {
+    const targetScope = payload.targetScope ?? scope;
+    const sourceProjectId = payload.projectId ?? context.projectId;
+    const targetProjectId = payload.targetProjectId ?? payload.toProjectId ?? payload.projectId;
+    const crossProject =
+      scope === 'project' &&
+      targetScope === 'project' &&
+      targetProjectId !== undefined &&
+      targetProjectId !== sourceProjectId;
+    if (targetScope !== scope || crossProject) {
       return moveTerm(context, {
         ...payload,
         fromScope: scope,
-        toScope: payload.targetScope,
-        toProjectId: payload.targetProjectId ?? payload.projectId,
+        fromProjectId: payload.projectId,
+        toScope: targetScope,
+        toProjectId: targetProjectId,
       });
     }
     return mutate(context, scope, payload, 'update');

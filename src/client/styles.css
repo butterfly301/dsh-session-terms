@@ -15,6 +15,7 @@
 
 .st-root {
   box-sizing: border-box;
+  flex: none;
   width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));
   max-width: var(--dsh-composer-card-max-width, 748px);
   margin: 0 auto;
@@ -26,7 +27,7 @@
   background: var(--dsw-alias-bg-layer-1);
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 10px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .st-root[data-expanded='true'] {
@@ -77,12 +78,6 @@
   gap: 5px;
   align-content: flex-start;
   min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-
-.st-root[data-expanded='true'] .st-grid {
-  flex: 1;
 }
 
 .st-chipwrap {
@@ -123,12 +118,42 @@
   cursor: default;
 }
 
+:is(
+  .st-root,
+  .st-dialog,
+  .st-sidebar-page,
+  .st-tip,
+  .st-pin,
+  .st-color-popover,
+  .st-selection-actions
+),
+:is(
+    .st-root,
+    .st-dialog,
+    .st-sidebar-page,
+    .st-tip,
+    .st-pin,
+    .st-color-popover,
+    .st-selection-actions
+  )
+  :is(button, input, textarea, select, [tabindex]):focus {
+  outline: none;
+}
+
 .st-btn:focus-visible,
 .st-chip:focus-visible,
-.st-field:focus-visible,
-.st-tip:focus-visible {
-  outline: 2px solid var(--dsw-alias-state-business-primary);
-  outline-offset: 2px;
+.st-tip:focus-visible,
+.st-tab:focus-visible,
+.st-sidebar-item:focus-visible,
+.st-perm-option:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #4d6bfe);
+  outline-offset: 1px;
+}
+
+.st-field:focus,
+.st-field:focus-visible {
+  outline: none;
+  border-color: var(--dsw-alias-state-business-primary, #4d6bfe);
 }
 
 .st-primary {
@@ -736,7 +761,7 @@
   height: 10px;
   border: 2px solid #fff;
   border-radius: 50%;
-  box-shadow: 0 0 0 1px #000;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 35%);
   transform: translate(-50%, -50%);
   pointer-events: none;
 }
@@ -770,7 +795,7 @@
   width: 9px;
   height: 18px;
   background: #fff;
-  border: 1px solid #222;
+  border: 1px solid rgb(128 128 128 / 55%);
   border-radius: 2px;
   box-shadow: 0 0 0 1px #fff;
 }
@@ -779,7 +804,7 @@
   width: 7px;
   height: 16px;
   background: #fff;
-  border: 1px solid #222;
+  border: 1px solid rgb(128 128 128 / 55%);
   border-radius: 2px;
   box-shadow: 0 0 0 1px #fff;
 }
@@ -868,6 +893,16 @@
 }
 
 /* Three-level scopes: grouped dock rows, permission badge, approval cards. */
+.st-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .st-group {
   display: flex;
   flex-direction: column;
@@ -902,24 +937,20 @@
   gap: 5px;
 }
 
-.st-perm-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+.st-perm-icon {
+  display: block;
   flex: none;
-  background: var(--dsw-alias-label-secondary);
+  color: currentColor;
 }
 
-.st-perm-dot[data-level='deny'] {
-  background: var(--dsw-alias-state-error-primary, #c23b3b);
+.st-perm-option-label {
+  flex: 1;
 }
 
-.st-perm-dot[data-level='ask'] {
-  background: var(--dsw-alias-state-warning-primary, #c08a1e);
-}
-
-.st-perm-dot[data-level='allow'] {
-  background: var(--dsw-alias-state-success-primary, #2f8f4e);
+.st-perm-check {
+  display: block;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
 }
 
 .st-perm-text {
@@ -929,7 +960,7 @@
 
 .st-perm-menu {
   position: absolute;
-  top: calc(100% + 4px);
+  bottom: calc(100% + 4px);
   right: 0;
   z-index: 30;
   min-width: 180px;
@@ -976,12 +1007,21 @@
 }
 
 .st-perm-choice {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
 }
 
-.st-perm-active {
-  outline: 1px solid var(--dsw-alias-label-primary);
-  outline-offset: -1px;
+.st-btn.st-perm-active {
+  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));
+  border-color: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+
+.st-btn.st-perm-active:hover {
+  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));
 }
 
 .st-tabs {
@@ -993,16 +1033,21 @@
 
 .st-tab {
   padding: 4px 10px;
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
-  color: inherit;
+  color: var(--dsw-alias-label-secondary);
   font: inherit;
   cursor: pointer;
 }
 
+.st-tab:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
 .st-tab-active {
-  background: var(--dsw-alias-bg-layer-2);
+  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));
+  color: var(--dsw-alias-label-primary);
   font-weight: 600;
 }
 

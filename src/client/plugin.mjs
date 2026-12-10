@@ -48,7 +48,6 @@ export function createClientPlugin({ React, resources, styles }) {
       'sessions',
       'remote',
       'remote.commands',
-      'layout',
     ],
     apply(ctx) {
       const request = createTermsRequest(ctx.remote.commands);
@@ -107,7 +106,12 @@ export function createClientPlugin({ React, resources, styles }) {
           ctx.sessions.list.getSnapshot,
         );
         const sessionId = currentSessionId();
-        return h(Sidebar, { sessionId, request, t });
+        return h(Sidebar, {
+          sessionId,
+          request,
+          onChanged: () => void registry.pollActive(),
+          t,
+        });
       }
 
       ctx.effect(() => () => registry.dispose(), 'session-terms: state');
@@ -133,7 +137,7 @@ export function createClientPlugin({ React, resources, styles }) {
       }, 'session-terms: styles');
       ctx.effect(() => {
         const refresh = () => {
-          if (document.visibilityState === 'visible') void registry.refreshActive();
+          if (document.visibilityState === 'visible') void registry.pollActive();
         };
         window.addEventListener('focus', refresh);
         document.addEventListener('visibilitychange', refresh);
@@ -178,7 +182,7 @@ export function createClientPlugin({ React, resources, styles }) {
             name: 'sidebar.panellist',
             id: PANEL_ID,
             order: 40,
-            label: () => localize('sidebarTitle'),
+            label: () => translate('sidebarTitle'),
             locale: NAMESPACE,
           },
           PanelIcon,

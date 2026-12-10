@@ -303,3 +303,68 @@ test('谱系清理删除所有无存活会话的会话库', async () => {
   const removed = await repository.pruneSessions(new Set(['lineage:a']));
   assert.deepEqual(removed, ['lineage:b']);
 });
+
+test('迁入会话保留 expanded 字段且颜色统一为小写', async () => {
+  const { repository, tables } = repositoryFixture();
+  const context = { sessionKey: 'lineage:exp', projectId: 'ws-1' };
+  await repository.call(context, 'setExpanded', { expanded: true });
+  const created = await repository.call(context, 'create', {
+    scope: 'global',
+    name: 'GlobalColor',
+    color: '#112233',
+  });
+  const id = created.state.global.terms[0].id;
+  const moved = await repository.call(context, 'move', {
+    fromScope: 'global',
+    toScope: 'session',
+    id,
+    color: '#AABBCC',
+  });
+  assert.equal(moved.state.expanded, true);
+  assert.equal(moved.state.session.terms[0].color, '#aabbcc');
+  const stored = [...tables.sessions.records.values()][0];
+  assert.equal(stored.expanded, true);
+});
+
+test('跨项目相反方向并发迁移不会死锁', async () => {
+  const { repository, tables } = repositoryFixture();
+  const origPut = tables.projects.put;
+  tables.projects.put = async (key, value) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return origPut(key, value);
+  };
+  const ctxA = { sessionKey: 'lineage:p', projectId: 'ws-a' };
+  const ctxB = { sessionKey: 'lineage:p', projectId: 'ws-b' };
+  const a = await repository.call(ctxA, 'create', { scope: 'project', name: 'FromA' });
+  const b = await repository.call(ctxB, 'create', { scope: 'project', name: 'FromB' });
+  const outcome = await Promise.race([
+    Promise.all([
+      repository.call(ctxA, 'move', {
+        fromScope: 'project',
+        fromProjectId: 'ws-a',
+        toScope: 'project',
+        toProjectId: 'ws-b',
+        id: a.state.project.terms[0].id,
+      }),
+      repository.call(ctxB, 'move', {
+        fromScope: 'project',
+        fromProjectId: 'ws-b',
+        toScope: 'project',
+        toProjectId: 'ws-a',
+        id: b.state.project.terms[0].id,
+      }),
+    ]).then(() => 'ok'),
+    new Promise((resolve) => setTimeout(() => resolve('deadlock'), 500)),
+  ]);
+  assert.equal(outcome, 'ok');
+  assert.equal(repository.workspaceSnapshot('ws-a').project.terms[0].name, 'FromB');
+  assert.equal(repository.workspaceSnapshot('ws-b').project.terms[0].name, 'FromA');
+});
+
+test('workspaceSnapshot 缺少工作区标识时拒绝', () => {
+  const { repository } = repositoryFixture();
+  assert.throws(
+    () => repository.workspaceSnapshot(null),
+    (error) => error instanceof TermsError && error.code === 'no-project',
+  );
+});

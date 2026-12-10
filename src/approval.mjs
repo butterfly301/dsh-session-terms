@@ -26,11 +26,17 @@ export function createApprovalQueue() {
     request(descriptor, signal) {
       if (signal?.aborted) return Promise.reject(new ApprovalCancelled());
       const approvalId = descriptor.approvalId ?? randomUUID();
+      let finish;
+      const done = new Promise((resolveDone) => {
+        finish = resolveDone;
+      });
       return new Promise((resolve, reject) => {
         const entry = {
           approvalId,
           sessionKey: descriptor.sessionKey,
           descriptor: { ...descriptor, approvalId },
+          done,
+          finish,
           settle(decision) {
             pending.delete(approvalId);
             signal?.removeEventListener?.('abort', onAbort);
@@ -39,6 +45,7 @@ export function createApprovalQueue() {
           fail(error) {
             pending.delete(approvalId);
             signal?.removeEventListener?.('abort', onAbort);
+            finish();
             reject(error);
           },
         };
@@ -51,7 +58,7 @@ export function createApprovalQueue() {
      * Answer one pending card.
      * @param {{ approvalId: string, decision: 'approve' | 'reject', selectedIndexes?: number[], reason?: string }} payload
      */
-    resolve(payload) {
+    async resolve(payload) {
       const entry = pending.get(payload?.approvalId);
       if (!entry) throw new ApprovalUnknown(payload?.approvalId);
       if (payload.decision === 'approve') {
@@ -60,8 +67,19 @@ export function createApprovalQueue() {
           selectedIndexes: Array.isArray(payload.selectedIndexes)
             ? payload.selectedIndexes
             : undefined,
+          complete: () => entry.finish(),
         });
+        let timer;
+        await Promise.race([
+          entry.done,
+          new Promise((resolveTimeout) => {
+            timer = setTimeout(resolveTimeout, 5000);
+            timer?.unref?.();
+          }),
+        ]);
+        clearTimeout(timer);
       } else {
+        entry.finish();
         entry.settle({ decision: 'reject', reason: payload.reason ?? '' });
       }
       return true;

@@ -133,12 +133,12 @@ test('完全权限下直接写入，不再出现审批卡片', async () => {
   assert.equal(state.permission, 'allow');
 });
 
-test('批量新增遇到同名自动跳过并只返回新建项', async () => {
+test('批量新增遇到同名自动跳过并只返回新建项与跳过项', async () => {
   const host = await open({ agents: MAIN }, new Map([['session-A', identity]]));
   assert.equal((await host.mainRequest('setPermission', { permission: 'allow' })).ok, true);
   await write(host, host.mainAgent, 'session_terms_create', {
     scope: 'session',
-    items: [{ name: 'A' }],
+    items: [{ name: 'A' }, { name: 'Other' }],
   });
   const output = await write(host, host.mainAgent, 'session_terms_create', {
     scope: 'session',
@@ -146,12 +146,24 @@ test('批量新增遇到同名自动跳过并只返回新建项', async () => {
   });
   const lines = output.split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(
-    lines.map((line) => line.name),
+    lines.filter((line) => !line.skipped).map((line) => line.name),
     ['B'],
   );
+  assert.deepEqual(
+    lines.filter((line) => line.skipped),
+    [{ skipped: true, name: 'A', reason: 'duplicate-name' }],
+  );
+
+  // When every item is skipped, existing unrelated terms are not dumped back.
+  const allDup = await write(host, host.mainAgent, 'session_terms_create', {
+    scope: 'session',
+    items: [{ name: 'A' }],
+  });
+  const dupLines = allDup.split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(dupLines, [{ skipped: true, name: 'A', reason: 'duplicate-name' }]);
 });
 
-test('跨项目只读查询与工作区列举返回其他工作区词库', async () => {
+test('跨项目只读查询与工作区列举返回其他工作区词库，不存在工作区返回专用提示', async () => {
   const other = { id: 'ws-2', title: 'Other', path: '/work/other', sessionIds: [] };
   const host = await open(
     { agents: MAIN, workspaces: [other] },
@@ -180,4 +192,122 @@ test('跨项目只读查询与工作区列举返回其他工作区词库', async
   const read = await host.toolFor(host.mainAgent).execute({ project: 'ws-2' }, {});
   assert.match(read, /"name":"P"/);
   assert.match(read, /"scope":"project"/);
+  const missingProject = await host.toolFor(host.mainAgent).execute({ project: 'ws-missing' }, {});
+  assert.match(missingProject, /en:projectNotFound/);
+});
+
+test('每次审批：部分勾选只写入选中项，resolveApproval 返回已落盘快照', async () => {
+  const host = await open({ agents: MAIN }, new Map([['session-A', identity]]));
+  assert.equal((await host.mainRequest('setPermission', { permission: 'ask' })).ok, true);
+  const writing = write(host, host.mainAgent, 'session_terms_create', {
+    scope: 'session',
+    items: [
+      { name: 'Keep', note: 'k', color: '#112233' },
+      { name: 'Skip', note: 's', color: '#445566' },
+    ],
+  });
+  const pending = await pendingFor(host, host.mainAgent);
+  assert.equal(pending.items[0].color, '#112233');
+  const resolved = JSON.parse(
+    (
+      await host.request(host.mainAgent, 'resolveApproval', {
+        approvalId: pending.approvalId,
+        decision: 'approve',
+        selectedIndexes: [0],
+      })
+    ).text,
+  );
+  assert.equal(resolved.ok, true);
+  assert.deepEqual(
+    resolved.state.terms.map((term) => term.name),
+    ['Keep'],
+  );
+  const output = await writing;
+  assert.match(output, /Keep/);
+  assert.doesNotMatch(output, /Skip/);
+});
+
+test('session_terms_update 支持默认色重置、空格修剪、跨会话影响提示且阻止越权写入其他工作区', async () => {
+  const cur = { id: 'ws-1', title: 'Cur', path: '/work/cur', sessionIds: ['session-A'] };
+  const other = { id: 'ws-secret', title: 'Secret', path: '/work/secret', sessionIds: [] };
+  const host = await open(
+    { agents: MAIN, workspaces: [cur, other] },
+    new Map([['session-A', identity]]),
+  );
+  assert.equal((await host.mainRequest('setPermission', { permission: 'allow' })).ok, true);
+  await write(host, host.mainAgent, 'session_terms_create', {
+    scope: 'session',
+    items: [{ name: 'Colored', note: 'n', color: '#123456' }],
+  });
+  const updated = await write(host, host.mainAgent, 'session_terms_update', {
+    scope: 'session',
+    name: 'Colored',
+    newName: '  Trimmed  ',
+    color: null,
+  });
+  const parsed = JSON.parse(updated);
+  assert.equal(parsed.name, 'Trimmed');
+  assert.equal(parsed.color, null);
+
+  // Attempt to smuggle targetProjectId into another workspace must not write to ws-secret.
+  await write(host, host.mainAgent, 'session_terms_update', {
+    scope: 'session',
+    name: 'Trimmed',
+    targetScope: 'project',
+    targetProjectId: 'ws-secret',
+  });
+  const secretState = JSON.parse(
+    (await host.request(host.mainAgent, 'getWorkspace', { projectId: 'ws-secret' })).text,
+  ).state;
+  assert.equal(secretState.project.terms.length, 0);
+
+  // Moving from session -> global under ask must show global cross-session impact.
+  assert.equal((await host.mainRequest('setPermission', { permission: 'ask' })).ok, true);
+  const moving = write(host, host.mainAgent, 'session_terms_update', {
+    scope: 'project',
+    name: 'Trimmed',
+    targetScope: 'global',
+  });
+  const pending = await pendingFor(host, host.mainAgent);
+  assert.equal(pending.action, 'move');
+  assert.match(pending.impact, /en:impactGlobal/);
+  await host.request(host.mainAgent, 'resolveApproval', {
+    approvalId: pending.approvalId,
+    decision: 'approve',
+  });
+  const movedOut = await moving;
+  assert.equal(JSON.parse(movedOut).scope, 'global');
+});
+
+test('session_terms_delete 审批、取消信号与缺少 scope 校验', async () => {
+  const host = await open({ agents: MAIN }, new Map([['session-A', identity]]));
+  assert.equal((await host.mainRequest('setPermission', { permission: 'ask' })).ok, true);
+  await host.mainRequest('create', { scope: 'session', name: 'ToDelete' });
+
+  const controller = new AbortController();
+  const abortedRun = host
+    .toolFor(host.mainAgent, 'session_terms_delete')
+    .execute({ scope: 'session', name: 'ToDelete' }, { signal: controller.signal });
+  const pending = await pendingFor(host, host.mainAgent);
+  assert.equal(pending.action, 'delete');
+  controller.abort();
+  await assert.rejects(abortedRun, { code: 'approval-cancelled' });
+  assert.equal((await host.mainRequest('get')).state.pendingApprovals.length, 0);
+
+  await assert.rejects(
+    write(host, host.mainAgent, 'session_terms_create', { name: 'MissingScope' }),
+    { code: 'unknown-scope' },
+  );
+
+  const deleting = write(host, host.mainAgent, 'session_terms_delete', {
+    scope: 'session',
+    name: 'ToDelete',
+  });
+  const pendingDel = await pendingFor(host, host.mainAgent);
+  await host.request(host.mainAgent, 'resolveApproval', {
+    approvalId: pendingDel.approvalId,
+    decision: 'approve',
+  });
+  assert.match(await deleting, /en:deletedOne/);
+  assert.equal((await host.mainRequest('get')).state.terms.length, 0);
 });

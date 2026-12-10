@@ -9,7 +9,7 @@ const SCOPE_LABEL = { session: 'scopeSession', project: 'scopeProject', global: 
 
 export function createManager({ React, useTerms, ui, TermEditor }) {
   const { createElement: h, useEffect, useId, useState } = React;
-  const { button, iconButton, Modal, Status, errorText } = ui;
+  const { button, iconButton, permissionIcon, Modal, Status, errorText } = ui;
 
   function PermissionSwitch({ data, store, busy, t }) {
     return h(
@@ -18,9 +18,15 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       h('span', { className: 'st-perm-caption' }, t('permissionBadge')),
       ['deny', 'ask', 'allow'].map((level) =>
         button(
-          t(PERMISSION_LABEL[level]),
+          h(
+            'span',
+            { className: 'st-perm-inner' },
+            permissionIcon(level, 15),
+            t(PERMISSION_LABEL[level]),
+          ),
           () => void store.mutate('setPermission', { permission: level }),
           {
+            key: level,
             className: `st-btn st-perm-choice${data?.permission === level ? ' st-perm-active' : ''}`,
             disabled: busy || !data,
             'aria-pressed': data?.permission === level,
@@ -49,7 +55,8 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
     const hasProject = Boolean(data?.project);
     const activeTab = tab === 'project' && !hasProject ? 'all' : tab;
     const scoped = activeTab !== 'all';
-    const terms = scoped ? termsOfScope(data, activeTab) : (data?.all ?? []);
+    const allTerms = data?.all ?? [];
+    const terms = scoped ? allTerms.filter((term) => term.scope === activeTab) : allTerms;
     const visible = terms.filter((term) => matches(term, query));
     const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
 
@@ -97,16 +104,17 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       if (!parentAvailable() || (selecting && term)) return;
       const scope = term?.scope ?? (scoped ? activeTab : 'session');
       const current = term
-        ? termsOfScope(store.getSnapshot().data, term.scope).find((item) => item.id === term.id)
+        ? termsOfScope(store.getSnapshot().data, scope).find((item) => item.id === term.id)
         : undefined;
       if (term && !current) return;
-      setEditor(current ? { term: { ...current, scope: term.scope } } : { defaultScope: scope });
+      setEditor(current ? { term: { ...current, scope } } : { defaultScope: scope });
     }
 
     function removeTerm(term) {
       if (!parentAvailable() || selecting) return;
-      if (termsOfScope(store.getSnapshot().data, term.scope).some((item) => item.id === term.id))
-        void store.mutate('delete', { scope: term.scope, id: term.id });
+      const scope = term.scope ?? activeTab;
+      if (termsOfScope(store.getSnapshot().data, scope).some((item) => item.id === term.id))
+        void store.mutate('delete', { scope, id: term.id });
     }
 
     function beginDelete() {
@@ -156,7 +164,8 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
         : 0;
 
     function renderRow(term) {
-      const drag = dragProps(term, term.scope, store, busy || selecting || nestedOpen || !scoped);
+      const termScope = term.scope ?? activeTab;
+      const drag = dragProps(term, termScope, store, busy || selecting || nestedOpen || !scoped);
       const checked = selected.has(term.id);
       const shadowedLabel =
         term.shadowedBy === 'session'
@@ -216,7 +225,7 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       return h(
         'li',
         {
-          key: `${term.scope}:${term.id}`,
+          key: `${termScope}:${term.id}`,
           className: 'st-row',
           'data-selected': selecting && checked,
           'data-shadowed': Boolean(term.shadowedBy),
@@ -235,7 +244,7 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
             'div',
             { className: 'st-row-name', style: { color: term.color ?? undefined } },
             term.name,
-            h('span', { className: 'st-row-scope' }, t(SCOPE_LABEL[term.scope])),
+            h('span', { className: 'st-row-scope' }, t(SCOPE_LABEL[termScope])),
             shadowedLabel
               ? h('span', { className: 'st-shadowed', title: shadowedLabel }, t('shadowed'))
               : null,
@@ -260,7 +269,12 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       );
     }
 
-    const impact = pending && pending.scope !== 'session' ? t(`impact.${pending.scope}`) : '';
+    const impact =
+      pending?.scope === 'project'
+        ? t('impactProject')
+        : pending?.scope === 'global'
+          ? t('impactGlobal')
+          : '';
 
     return h(
       React.Fragment,
@@ -374,7 +388,18 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
             )
           : null,
       ),
-      editor ? h(TermEditor, { ...editor, sessionId, onClose: () => setEditor(null), t }) : null,
+      editor
+        ? h(TermEditor, {
+            ...editor,
+            key: editor.term
+              ? `term:${editor.term.scope}:${editor.term.id}`
+              : `new:${editor.defaultScope ?? 'session'}`,
+            sessionId,
+            onEditTerm: (targetTerm) => setEditor({ term: targetTerm }),
+            onClose: () => setEditor(null),
+            t,
+          })
+        : null,
       pending !== null
         ? h(
             Modal,

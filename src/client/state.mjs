@@ -105,6 +105,12 @@ function normalized(state) {
   };
 }
 
+function acceptableRevision(previous, next) {
+  if (!previous) return true;
+  if ((previous.projectId ?? null) !== (next.projectId ?? null)) return true;
+  return next.revision >= previous.revision;
+}
+
 const errorOf = (result) =>
   result?.ok === false
     ? {
@@ -171,6 +177,7 @@ function makeStore(sessionId, request, options, lifecycle) {
   };
   let alive = true,
     pendingLoad = null,
+    pendingPoll = null,
     queuedRefresh = null,
     writing = false,
     undoTimer;
@@ -207,7 +214,7 @@ function makeStore(sessionId, request, options, lifecycle) {
         if (
           result?.ok === true &&
           validData(result.state) &&
-          (!snapshot.data || result.state.revision >= snapshot.data.revision)
+          acceptableRevision(snapshot.data, result.state)
         ) {
           publish({ data: normalized(result.state), ...(preserveError ? {} : { error: null }) });
           return true;
@@ -247,6 +254,33 @@ function makeStore(sessionId, request, options, lifecycle) {
       };
     },
     load: () => load(),
+    poll() {
+      if (!alive || writing || pendingLoad || pendingPoll || !snapshot.data)
+        return Promise.resolve(false);
+      pendingPoll = Promise.resolve().then(async () => {
+        try {
+          const result = await call('get', {});
+          if (!alive || writing || !snapshot.data) return false;
+          if (
+            result?.ok === true &&
+            validData(result.state) &&
+            acceptableRevision(snapshot.data, result.state)
+          ) {
+            const next = normalized(result.state);
+            if (JSON.stringify(next) !== JSON.stringify(snapshot.data)) {
+              publish({ data: next });
+            }
+            return true;
+          }
+          return false;
+        } finally {
+          pendingPoll = null;
+          lifecycle();
+        }
+      });
+      lifecycle();
+      return pendingPoll;
+    },
     async mutate(action, payload = {}) {
       if (!alive || writing || pendingLoad || !snapshot.data) return false;
       const previous = snapshot.data;
@@ -265,7 +299,7 @@ function makeStore(sessionId, request, options, lifecycle) {
         if (
           result?.ok === true &&
           validData(result.state) &&
-          result.state.revision >= previous.revision
+          acceptableRevision(previous, result.state)
         ) {
           publish({ data: normalized(result.state), error: null });
           if (action === 'delete') {
@@ -319,7 +353,8 @@ function makeStore(sessionId, request, options, lifecycle) {
     },
   };
   internals.set(store, {
-    pending: () => writing || pendingLoad !== null || queuedRefresh !== null,
+    pending: () =>
+      writing || pendingLoad !== null || pendingPoll !== null || queuedRefresh !== null,
   });
   return store;
 }
@@ -378,6 +413,16 @@ export function createTermsRegistry(request, options = {}) {
         [...entries.values()]
           .filter((entry) => entry.store.active())
           .map((entry) => entry.store.load()),
+      );
+    },
+    pollActive() {
+      if (disposed) return Promise.resolve([]);
+      return Promise.all(
+        [...entries.values()]
+          .filter((entry) => entry.store.active())
+          .map((entry) =>
+            entry.store.getSnapshot().data ? entry.store.poll() : entry.store.load(),
+          ),
       );
     },
     dispose() {

@@ -169,8 +169,8 @@ async function main() {
     assert.equal(gate.state.appended, 1);
     assert.equal(countNotes(request), 1);
     const note = request.messages.find((message) => message.source?.kind === 'session-terms');
-    assert.equal(note.source.termId, terms[0].id);
-    assert.equal(textOf(note), '灯塔\n登录服务重构项目的代称');
+    assert.deepEqual(note.source, { kind: 'session-terms' });
+    assert.equal(textOf(note), '灯塔: 登录服务重构项目的代称');
     assert.equal(textOf(note).includes(terms[0].id), false);
     compact();
     assert.equal(countNotes(await send('灯塔')), 1);
@@ -199,7 +199,7 @@ async function main() {
     const request = await send('灯塔');
     const notes = request.messages.filter((message) => message.source?.kind === 'session-terms');
     assert.equal(gate.state.appended, 3);
-    assert.equal(textOf(notes.at(-1)), `灯塔\n${original}`);
+    assert.equal(textOf(notes.at(-1)), `灯塔: ${original}`);
     for (const note of notes) assert.equal(textOf(note).startsWith('{'), false);
     await send('灯塔');
     assert.equal(gate.state.appended, 3);
@@ -614,11 +614,11 @@ async function main() {
     await send(original);
     terms[0] = { ...terms[0], name: '灯塔计划', version: 2 };
     await send('灯塔计划');
-    terms[0] = { ...terms[0], name: original, version: 3 };
+    terms[0] = { ...terms[0], name: original, note: '新含义', version: 3 };
     const request = await send(original);
     const notes = request.messages.filter((message) => message.source?.kind === 'session-terms');
     assert.equal(notes.length, 3);
-    assert.equal(textOf(notes.at(-1)).split('\n')[0], original);
+    assert.equal(textOf(notes.at(-1)), `${original}: 新含义`);
     await send(original);
     assert.equal(gate.state.appended, 3);
   });
@@ -633,7 +633,7 @@ async function main() {
     );
     assert.equal(countNotes(request), 1);
     const note = request.messages.find((message) => message.source?.kind === 'session-terms');
-    assert.equal(note.source.termId, terms[0].id);
+    assert.deepEqual(note.source, { kind: 'session-terms' });
     assert.equal(textOf(note).includes(terms[0].id), false);
     assert.equal(gate.state.appended, 1);
   });

@@ -126,6 +126,11 @@ function scopeOf(input, context) {
   return input;
 }
 
+function requireScope(input, context) {
+  if (input === undefined) throw new TermsError('unknown-scope');
+  return scopeOf(input, context);
+}
+
 function normalizeItems(args) {
   if (Array.isArray(args.items)) return args.items;
   if (typeof args.name === 'string')
@@ -189,9 +194,9 @@ export async function apply(ctx) {
   async function contextFor(sessionId) {
     const key = await identity.keyFor(sessionId);
     if (key.startsWith('lineage:') && !migrated.has(sessionId)) {
-      migrated.add(sessionId);
       try {
         await repository.migrateSessionKey(sessionId, key);
+        migrated.add(sessionId);
       } catch {
         // A failed migration leaves the fallback record readable; retrying is
         // safe because the operation is idempotent.
@@ -203,9 +208,10 @@ export async function apply(ctx) {
   }
 
   function cachedContext(sessionId) {
-    const known = contexts.get(sessionId);
-    if (known !== undefined) return known;
-    const key = identity.cachedKeyOf(sessionId) ?? `session:${sessionId}`;
+    const key =
+      identity.cachedKeyOf(sessionId) ??
+      contexts.get(sessionId)?.sessionKey ??
+      `session:${sessionId}`;
     return { sessionKey: key, projectId: projectIdOf(sessionId) };
   }
 
@@ -332,7 +338,7 @@ export async function apply(ctx) {
             };
             break;
           case 'resolveApproval':
-            approval.resolve(payload);
+            await approval.resolve(payload);
             synchronizeAll();
             result = { ok: true, state: stateWithApprovals(context, repository.snapshot(context)) };
             break;
@@ -407,28 +413,29 @@ export async function apply(ctx) {
   function registerWriteTools(agent) {
     const disposers = [];
     const sessionIdOf = () => agent.session.id;
+    const nullableColorSchema = { oneOf: [{ type: 'string' }, { type: 'null' }] };
     disposers.push(
       agent.ctx.tools.register(
         defineTool({
           name: CREATE_TOOL,
           description: t('createDescription'),
           parameters: {
-            scope: { type: 'string', enum: ['session', 'project', 'global'] },
+            scope: { type: 'string', enum: ['session', 'project', 'global'], required: true },
             items: {
               type: 'array',
               items: {
                 type: 'object',
+                additionalProperties: false,
                 properties: {
-                  name: { type: 'string' },
+                  name: { type: 'string', required: true },
                   note: { type: 'string' },
-                  color: { type: 'string' },
+                  color: nullableColorSchema,
                 },
-                required: ['name'],
               },
             },
             name: { type: 'string' },
             note: { type: 'string' },
-            color: { type: 'string' },
+            color: nullableColorSchema,
           },
           output: { schema: { type: 'string' }, render: (_args, value) => renderLines(value) },
           async execute(args, exec) {
@@ -437,8 +444,9 @@ export async function apply(ctx) {
             const context = await contextFor(sessionId);
             const permission = repository.permissionOf(context).agentPermission;
             if (permission === 'deny') return t('noPermission');
-            const scope = scopeOf(args.scope, context);
+            const scope = requireScope(args.scope, context);
             const items = normalizeItems(args);
+            let complete;
             if (permission === 'ask') {
               const decision = await approvalRequest(
                 agent,
@@ -450,12 +458,14 @@ export async function apply(ctx) {
                   items: items.map((item) => ({
                     name: String(item.name ?? ''),
                     note: String(item.note ?? ''),
+                    color: item.color ?? null,
                   })),
                 },
                 exec.signal,
               );
               if (decision.decision === 'reject')
                 return decision.reason ? `${t('rejected')}: ${decision.reason}` : t('rejected');
+              complete = decision.complete;
               if (decision.selectedIndexes !== undefined) {
                 const selected = items.filter((_item, index) =>
                   decision.selectedIndexes.includes(index),
@@ -464,9 +474,20 @@ export async function apply(ctx) {
                 items.push(...selected);
               }
             }
-            const result = await repository.call(context, 'createMany', { scope, items });
-            const names = (result.created ?? []).filter(Boolean);
-            return renderResult(result.state, scope, names.length ? names : undefined);
+            try {
+              if (!items.length) return '';
+              const result = await repository.call(context, 'createMany', { scope, items });
+              const names = (result.created ?? []).filter(Boolean);
+              const lines = [];
+              if (names.length) lines.push(renderResult(result.state, scope, names));
+              for (const skipped of result.skipped ?? [])
+                lines.push(
+                  JSON.stringify({ skipped: true, name: skipped.name, reason: skipped.reason }),
+                );
+              return lines.filter(Boolean).join('\n');
+            } finally {
+              complete?.();
+            }
           },
         }),
       ),
@@ -477,12 +498,12 @@ export async function apply(ctx) {
           name: UPDATE_TOOL,
           description: t('updateDescription'),
           parameters: {
-            scope: { type: 'string', enum: ['session', 'project', 'global'] },
+            scope: { type: 'string', enum: ['session', 'project', 'global'], required: true },
             id: { type: 'string' },
             name: { type: 'string' },
             newName: { type: 'string' },
             note: { type: 'string' },
-            color: { type: 'string' },
+            color: nullableColorSchema,
             targetScope: { type: 'string', enum: ['session', 'project', 'global'] },
           },
           output: { schema: { type: 'string' }, render: (_args, value) => renderLines(value) },
@@ -492,7 +513,7 @@ export async function apply(ctx) {
             const context = await contextFor(sessionId);
             const permission = repository.permissionOf(context).agentPermission;
             if (permission === 'deny') return t('noPermission');
-            const scope = scopeOf(args.scope, context);
+            const scope = requireScope(args.scope, context);
             const targetScope = args.targetScope ? scopeOf(args.targetScope, context) : scope;
             const before = repository
               .snapshot(context)
@@ -502,6 +523,14 @@ export async function apply(ctx) {
                   (args.id !== undefined ? term.id === args.id : term.name === args.name),
               );
             if (before === undefined) throw new TermsError('missing-term');
+            const nextName = (args.newName ?? before.name).trim();
+            const impactScope =
+              scope === 'global' || targetScope === 'global'
+                ? 'global'
+                : scope === 'project' || targetScope === 'project'
+                  ? 'project'
+                  : null;
+            let complete;
             if (permission === 'ask') {
               const decision = await approvalRequest(
                 agent,
@@ -511,10 +540,10 @@ export async function apply(ctx) {
                   scopeLabel: scopeLabel(scope),
                   targetScope: targetScope === scope ? undefined : targetScope,
                   targetScopeLabel: targetScope === scope ? undefined : scopeLabel(targetScope),
-                  impact: scope === 'session' ? '' : t(`impact.${scope}`),
+                  impact: impactScope ? t(`impact.${impactScope}`) : '',
                   before: { name: before.name, note: before.note, color: before.color ?? null },
                   after: {
-                    name: args.newName ?? before.name,
+                    name: nextName,
                     note: args.note ?? before.note,
                     color: args.color === undefined ? (before.color ?? null) : args.color,
                   },
@@ -523,16 +552,21 @@ export async function apply(ctx) {
               );
               if (decision.decision === 'reject')
                 return decision.reason ? `${t('rejected')}: ${decision.reason}` : t('rejected');
+              complete = decision.complete;
             }
-            const result = await repository.call(context, 'update', {
-              ...args,
-              scope,
-              targetScope: targetScope === scope ? undefined : targetScope,
-              id: before.id,
-              name: args.newName ?? before.name,
-              note: args.note ?? before.note,
-            });
-            return renderResult(result.state, targetScope, [args.newName ?? before.name]);
+            try {
+              const result = await repository.call(context, 'update', {
+                scope,
+                targetScope: targetScope === scope ? undefined : targetScope,
+                id: before.id,
+                name: nextName,
+                note: args.note ?? before.note,
+                ...(args.color !== undefined ? { color: args.color } : {}),
+              });
+              return renderResult(result.state, targetScope, [nextName]);
+            } finally {
+              complete?.();
+            }
           },
         }),
       ),
@@ -543,7 +577,7 @@ export async function apply(ctx) {
           name: DELETE_TOOL,
           description: t('deleteDescription'),
           parameters: {
-            scope: { type: 'string', enum: ['session', 'project', 'global'] },
+            scope: { type: 'string', enum: ['session', 'project', 'global'], required: true },
             id: { type: 'string' },
             name: { type: 'string' },
           },
@@ -554,7 +588,7 @@ export async function apply(ctx) {
             const context = await contextFor(sessionId);
             const permission = repository.permissionOf(context).agentPermission;
             if (permission === 'deny') return t('noPermission');
-            const scope = scopeOf(args.scope, context);
+            const scope = requireScope(args.scope, context);
             const target = repository
               .snapshot(context)
               .all.find(
@@ -563,6 +597,7 @@ export async function apply(ctx) {
                   (args.id !== undefined ? term.id === args.id : term.name === args.name),
               );
             if (target === undefined) throw new TermsError('missing-term');
+            let complete;
             if (permission === 'ask') {
               const decision = await approvalRequest(
                 agent,
@@ -577,9 +612,14 @@ export async function apply(ctx) {
               );
               if (decision.decision === 'reject')
                 return decision.reason ? `${t('rejected')}: ${decision.reason}` : t('rejected');
+              complete = decision.complete;
             }
-            await repository.call(context, 'delete', { scope, id: target.id });
-            return t('deletedOne');
+            try {
+              await repository.call(context, 'delete', { scope, id: target.id });
+              return t('deletedOne');
+            } finally {
+              complete?.();
+            }
           },
         }),
       ),
@@ -630,7 +670,7 @@ export async function apply(ctx) {
               const workspace = listWorkspaceEntities().find(
                 (candidate) => String(candidate.id) === project || candidate.title === project,
               );
-              if (workspace === undefined) return t('noMatches');
+              if (workspace === undefined) return t('projectNotFound');
               const snapshot = repository.workspaceSnapshot(String(workspace.id));
               let terms = snapshot.project.terms.map((term) => ({ ...term, scope: 'project' }));
               if (names !== undefined) terms = terms.filter((term) => names.includes(term.name));
@@ -656,6 +696,15 @@ export async function apply(ctx) {
         }),
       );
       void contextFor(sessionId).then(() => synchronize(entry));
+      const removeSessionListener =
+        typeof agent.ctx.on === 'function'
+          ? agent.ctx.on('session/event', (session, event) => {
+              if (session !== agent.session || migrated.has(sessionId)) return;
+              if (event?.type === 'user/message' && event.data?.source?.kind === 'user') {
+                void contextFor(sessionId).then(() => synchronize(entry));
+              }
+            })
+          : undefined;
       entry.removeSection = agent.ctx.systemPrompt.section({
         name: 'session-terms:guidance',
         order: 9100,
@@ -664,8 +713,9 @@ export async function apply(ctx) {
       });
       return async () => {
         entry.disposed = true;
+        await removeSessionListener?.();
         await removeLookup();
-        entry.writeDispose?.();
+        await entry.writeDispose?.();
         entry.removeSection?.();
         await gate.dispose();
       };
@@ -677,6 +727,7 @@ export async function apply(ctx) {
   ctx.on('agent/created', ({ agent }) => attach(agent));
   ctx.on('agent/disposed', ({ agent }) => {
     identity.forget(agent.session.id);
+    migrated.delete(agent.session.id);
     contexts.delete(agent.session.id);
     attached.delete(agent);
   });

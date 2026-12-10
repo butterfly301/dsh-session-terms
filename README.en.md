@@ -36,7 +36,7 @@ The bar appears as soon as the conversation opens.
 - **Color**: pick a text color in the editor, and both the bar and the conversation transcript use it.
 - **Search and reorder**: expand the bar or open the manager to search names and notes. Drag the handle, or focus it and press Alt plus Up or Down. Dragging only reorders inside one library.
 - **Batch delete**: the manager supports multi-select and clearing one library. Project and global changes warn about their cross-session effect.
-- **Agent permission**: the badge at the right of the bar opens the switch between no permission, ask before each change, and full permission.
+- **Agent permission**: the badge at the right of the bar opens the switch between read only, ask before each change, and full permission.
 
 ## Left sidebar
 

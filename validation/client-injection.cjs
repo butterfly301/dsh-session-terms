@@ -55,7 +55,16 @@ async function main() {
         declaration = value;
       },
     };
-    vm.runInNewContext(source, { window, document, navigator, console, setTimeout, clearTimeout });
+    vm.runInNewContext(source, {
+      window,
+      document,
+      navigator,
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    });
     const plugin = declaration.factory((name) => require(name));
     assert(
       plugin.inject.includes('conversation'),

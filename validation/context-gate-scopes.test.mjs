@@ -61,8 +61,8 @@ test('首次命中的术语随消息批次进入模型上下文', async () => {
   const decision = await preStep(handlers, '灯塔计划开始了');
   assert.equal(decision.kind, 'enter');
   assert.equal(decision.messages.length, 1);
-  assert.deepEqual(decision.messages[0].source, { kind: 'session-terms', termId: 'g1' });
-  assert.equal(decision.messages[0].content[0].text, '灯塔\n全局备注');
+  assert.deepEqual(decision.messages[0].source, { kind: 'session-terms' });
+  assert.equal(decision.messages[0].content[0].text, '灯塔: 全局备注');
   await gate.dispose();
 });
 
@@ -72,21 +72,21 @@ test('同名会话覆盖生效时重新提供更高层的备注', async () => {
   const { agent, handlers, state } = fakeAgent([globalTerm]);
   const gate = installContextGate(agent, () => state.terms);
   await preStep(handlers, 'Foo');
-  // The lower entry is already in the transcript, but the effective term is now
-  // a different identity with different content.
+  // The lower entry is already in the transcript, but the effective term has
+  // different content.
   state.messages = [
     {
       id: 'provided',
       role: 'user',
-      source: { kind: 'session-terms', termId: 'g1' },
-      content: [{ type: 'text', text: 'Foo\nglobal note' }],
+      source: { kind: 'session-terms' },
+      content: [{ type: 'text', text: 'Foo: global note' }],
     },
   ];
   state.terms = [sessionTerm];
   const decision = await preStep(handlers, 'Foo', 2);
   assert.equal(decision.messages.length, 1);
-  assert.deepEqual(decision.messages[0].source, { kind: 'session-terms', termId: 's1' });
-  assert.equal(decision.messages[0].content[0].text, 'Foo\nsession note');
+  assert.deepEqual(decision.messages[0].source, { kind: 'session-terms' });
+  assert.equal(decision.messages[0].content[0].text, 'Foo: session note');
   await gate.dispose();
 });
 
@@ -99,8 +99,8 @@ test('删除高层后底层恢复生效并重新提供', async () => {
     {
       id: 'provided',
       role: 'user',
-      source: { kind: 'session-terms', termId: 's1' },
-      content: [{ type: 'text', text: 'Bar\nsession note' }],
+      source: { kind: 'session-terms' },
+      content: [{ type: 'text', text: 'Bar: session note' }],
     },
   ];
   state.terms = resolveScopedTerms({
@@ -109,8 +109,8 @@ test('删除高层后底层恢复生效并重新提供', async () => {
   }).effective.map((entry) => entry.term);
   const decision = await preStep(handlers, 'Bar', 2);
   assert.equal(decision.messages.length, 1);
-  assert.deepEqual(decision.messages[0].source, { kind: 'session-terms', termId: 'g1' });
-  assert.equal(decision.messages[0].content[0].text, 'Bar\nglobal note');
+  assert.deepEqual(decision.messages[0].source, { kind: 'session-terms' });
+  assert.equal(decision.messages[0].content[0].text, 'Bar: global note');
   await gate.dispose();
 });
 
@@ -168,6 +168,39 @@ test('查询结果仍按标识去重，备注更新后重新提供', async () =>
   state.terms = [term('g1', 'Foo', 'new')];
   const decision = await preStep(handlers, 'Foo', 3);
   assert.equal(decision.messages.length, 1);
-  assert.equal(decision.messages[0].content[0].text, 'Foo\nnew');
+  assert.equal(decision.messages[0].content[0].text, 'Foo: new');
+  await gate.dispose();
+});
+
+test('含冒号前缀的词条互不误判去重，且备注改回旧值仍会重新提供', async () => {
+  const shortTerm = term('t1', 'foo', 'bar: baz');
+  const longTerm = term('t2', 'foo: bar', 'other');
+  const { agent, handlers, state } = fakeAgent([shortTerm, longTerm]);
+  const gate = installContextGate(agent, () => state.terms);
+  state.messages = [
+    {
+      id: 'p1',
+      role: 'user',
+      source: { kind: 'session-terms' },
+      content: [{ type: 'text', text: 'foo: bar: baz' }],
+    },
+    {
+      id: 'p2',
+      role: 'user',
+      source: { kind: 'session-terms' },
+      content: [{ type: 'text', text: 'foo: bar: other' }],
+    },
+  ];
+  // Updating shortTerm and then reverting it must still re-inject even when longTerm exists.
+  state.terms = [term('t1', 'foo', 'updated'), longTerm];
+  const d1 = await preStep(handlers, 'foo', 2);
+  assert.equal(d1.messages.length, 1);
+  assert.equal(d1.messages[0].content[0].text, 'foo: updated');
+  state.messages.push(d1.messages[0]);
+
+  state.terms = [shortTerm, longTerm];
+  const d2 = await preStep(handlers, 'foo', 3);
+  assert.equal(d2.messages.length, 1);
+  assert.equal(d2.messages[0].content[0].text, 'foo: bar: baz');
   await gate.dispose();
 });
