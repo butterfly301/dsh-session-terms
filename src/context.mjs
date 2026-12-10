@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { matchTerms, renderContext, SOURCE_KIND, CONTEXT_TOOLS } from './terms.mjs';
+import { matchTerms, previewNote, renderContext, SOURCE_KIND, CONTEXT_TOOLS } from './terms.mjs';
 
 // Version-bound admission integration, verified against DSH 0.2.2-rc.3.
 // There is no public final-admission event. agent.inject() queues a later step
@@ -26,20 +26,27 @@ export function installContextGate(agent, getTerms) {
       .map((block) => block.text)
       .join('\n');
   const entryText = renderContext;
-  // Entries written before the source carried an id keep their identity in the
-  // JSON payload; lookup results do the same. Both are read by field.
+  // Lookup results are quoted back as entries. Older hosts wrote an id with
+  // every entry; brief listings carry only the name and note, so identity is
+  // the pair. Both shapes are read by field.
   const entryOf = (text) => {
     try {
       const entry = JSON.parse(text);
       if (entry === null || typeof entry !== 'object') return undefined;
-      if (typeof entry.id !== 'string') return undefined;
       if (typeof entry.name !== 'string' || typeof entry.note !== 'string') return undefined;
+      if (entry.id !== undefined && typeof entry.id !== 'string') return undefined;
       return entry;
     } catch {
       return undefined;
     }
   };
   const sameEntry = (entry, term) => entry.name === term.name && entry.note === term.note;
+  /** The note a plain `name: note` listing line carries, if it belongs to `term`. */
+  const noteOfLine = (line, term) => {
+    if (line === term.name) return '';
+    if (!line.startsWith(`${term.name}: `)) return undefined;
+    return line.slice(term.name.length + 2);
+  };
   const matchesPrefix = (text, name) =>
     text === name || text.startsWith(`${name}: `) || text.startsWith(`${name}\n`);
   const belongsToTerm = (text, term, allTerms) => {
@@ -80,8 +87,15 @@ export function installContextGate(agent, getTerms) {
       for (const block of message.content.toReversed()) {
         if (block.type !== 'text') continue;
         const entry = entryOf(block.text);
-        if (entry?.name !== term.name) continue;
-        return sameEntry(entry, term);
+        if (entry !== undefined) {
+          if (entry.name !== term.name) continue;
+          return sameEntry(entry, term);
+        }
+        for (const line of block.text.split('\n')) {
+          const note = noteOfLine(line, term);
+          if (note === undefined) continue;
+          return note === term.note || note === previewNote(term.note);
+        }
       }
     }
     return false;

@@ -4,10 +4,19 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { registerHooks } from 'node:module';
 
+/** Freeze a cloned JSON value the way the Host's tools pipeline does. */
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const key of Object.keys(value)) deepFreeze(value[key]);
+  return value;
+}
+
 const zodDouble = `
 const schema = (validate = () => true) => ({
   parse(value) { if (!validate(value)) throw Error('schema validation details'); return value; },
   min(size) { return schema(value => validate(value) && value.length >= size); },
+  max(size) { return schema(value => validate(value) && value.length <= size); },
   length(size) { return schema(value => validate(value) && value.length === size); },
   regex(pattern) { return schema(value => validate(value) && pattern.test(value)); },
   int() { return this; }, positive() { return this; }, nonnegative() { return this; },
@@ -56,6 +65,7 @@ function dictionary(language) {
       updateDescription: `${language}:updateDescription`,
       deleteDescription: `${language}:deleteDescription`,
       noMatches: `${language}:noMatches`,
+      moreResults: `${language}:moreResults {count}`,
       noPermission: `${language}:noPermission`,
       rejected: `${language}:rejected`,
       deletedOne: `${language}:deletedOne`,
@@ -185,9 +195,17 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
       tools: {
         register(value) {
           const key = `${id}:${value.name}`;
-          tools.set(key, value);
+          // The Host freezes tool arguments before execute; mirror that here so
+          // a plugin that edits its input fails in tests, not only in DSH.
+          const registered = {
+            ...value,
+            async execute(args, exec) {
+              return value.execute(deepFreeze(structuredClone(args ?? {})), exec);
+            },
+          };
+          tools.set(key, registered);
           return () => {
-            if (tools.get(key) === value) tools.delete(key);
+            if (tools.get(key) === registered) tools.delete(key);
           };
         },
       },
@@ -280,10 +298,10 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
     setFailure(error) {
       failure = error;
     },
-    request(agent, action, payload = {}) {
+    request(agent, action, payload = {}, locale) {
       return command.handler({
         agent,
-        rawInput: JSON.stringify({ action, payload }),
+        rawInput: JSON.stringify({ action, payload, ...(locale ? { locale } : {}) }),
       });
     },
   };

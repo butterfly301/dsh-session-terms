@@ -128,6 +128,20 @@ export function createScopedTermsRepository({ sessions, projects, globals, setti
   }
 
   /**
+   * The snapshot revision only. A client poll asks for this instead of the whole
+   * library, so an idle page costs one small record read per tick.
+   */
+  function revision(context) {
+    const session = readSessionLibrary(sessions, context.sessionKey);
+    const project = context.projectId
+      ? readLibrary(projects, `project:${context.projectId}`)
+      : null;
+    const global = readLibrary(globals, GLOBAL_KEY);
+    const permission = permissionOf(context);
+    return session.revision + (project?.revision ?? 0) + global.revision + permission.revision;
+  }
+
+  /**
    * Aggregate snapshot consumed by the dock, the manager and the command client.
    *
    * `terms` stays the effective term list for backward compatibility, while
@@ -467,6 +481,7 @@ export function createScopedTermsRepository({ sessions, projects, globals, setti
 
   return {
     call,
+    revision,
     snapshot,
     workspaceSnapshot,
     permissionOf,

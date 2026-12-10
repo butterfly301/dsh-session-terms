@@ -56,6 +56,7 @@ function backend() {
     },
     async request(sessionId, action, payload) {
       try {
+        if (action === 'probe') return { ok: true, revision: state.revision };
         if (action !== 'get') state = changeState(state, action, payload);
         return { ok: true, state: structuredClone(state) };
       } catch (error) {
@@ -216,14 +217,18 @@ test('transport and malformed states fail safely without publishing partial data
   );
   await store.load();
   const before = store.getSnapshot().data;
+  const sessionGroup = (patch) => ({
+    ...before,
+    groups: { ...before.groups, session: [{ ...before.groups.session[0], ...patch }] },
+  });
   for (const patch of [
     { revision: 1.5 },
     { revision: Number.MAX_SAFE_INTEGER + 1 },
-    { terms: [{ ...before.terms[0], order: 0.5 }] },
-    { terms: [{ ...before.terms[0], order: -1 }] },
-    { terms: [{ ...before.terms[0], version: Infinity }] },
+    sessionGroup({ order: 0.5 }),
+    sessionGroup({ order: -1 }),
+    sessionGroup({ version: Infinity }),
   ]) {
-    response = async () => ({ ok: true, state: { ...before, ...patch } });
+    response = async () => ({ ok: true, state: patch });
     assert.equal(await store.load(), false);
     assert.equal(store.getSnapshot().data, before);
     assert.equal(store.getSnapshot().error.code, 'invalid');
@@ -516,4 +521,158 @@ test('registry disposal waits for pending writes to settle and refreshActive onl
   assert.equal(await mutation, true);
   assert.equal(registry.size, 0);
   assert.equal(timer.size, 0);
+});
+
+test('scoped wire snapshot derives groups, effective and layer lists from all', async () => {
+  const wire = {
+    revision: 7,
+    expanded: true,
+    permission: 'ask',
+    projectId: 'ws-1',
+    all: [
+      {
+        id: 's1',
+        name: '白框',
+        note: '会话',
+        color: '#123456',
+        version: 2,
+        order: 0,
+        scope: 'session',
+        shadowedBy: null,
+      },
+      {
+        id: 'p1',
+        name: '白框',
+        note: '项目',
+        color: null,
+        version: 1,
+        order: 0,
+        scope: 'project',
+        shadowedBy: 'session',
+      },
+      {
+        id: 'p2',
+        name: '长条',
+        note: '项目二',
+        color: null,
+        version: 1,
+        order: 1,
+        scope: 'project',
+        shadowedBy: null,
+      },
+      {
+        id: 'g1',
+        name: '列表条',
+        note: '全局',
+        color: null,
+        version: 1,
+        order: 0,
+        scope: 'global',
+        shadowedBy: null,
+      },
+      {
+        id: 'g2',
+        name: '白框',
+        note: '全局被盖',
+        color: null,
+        version: 1,
+        order: 1,
+        scope: 'global',
+        shadowedBy: 'session',
+      },
+    ],
+    session: { revision: 3 },
+    project: { revision: 2 },
+    global: { revision: 2 },
+    pendingApprovals: [],
+  };
+  const store = createTermsStore('session', async () => ({
+    ok: true,
+    state: structuredClone(wire),
+  }));
+  await store.load();
+  const data = store.getSnapshot().data;
+  assert.deepEqual(
+    data.groups.session.map((term) => term.name),
+    ['白框'],
+  );
+  assert.deepEqual(
+    data.groups.project.map((term) => term.name),
+    ['长条'],
+  );
+  assert.deepEqual(
+    data.groups.global.map((term) => term.name),
+    ['列表条'],
+  );
+  assert.deepEqual(
+    data.effective.map((term) => term.name),
+    ['白框', '长条', '列表条'],
+  );
+  assert.deepEqual(
+    data.terms.map((term) => term.name),
+    ['白框', '列表条', '长条'],
+  );
+  assert.deepEqual(
+    data.session.terms.map((term) => [term.name, term.id]),
+    [['白框', 's1']],
+  );
+  assert.deepEqual(
+    data.project.terms.map((term) => term.name),
+    ['白框', '长条'],
+  );
+  assert.deepEqual(
+    data.global.terms.map((term) => term.name),
+    ['列表条', '白框'],
+  );
+  assert.equal(data.session.revision, 3);
+  assert.equal(data.project.revision, 2);
+  assert.equal(data.global.revision, 2);
+  assert.equal(data.session.terms[0].scope, undefined);
+  store.dispose();
+});
+
+test('poll probes the revision, backs off while unchanged and reloads on change', async () => {
+  const server = backend();
+  const calls = [];
+  const store = createTermsStore('session', (sessionId, action, payload) => {
+    calls.push(action);
+    return server.request(sessionId, action, payload);
+  });
+  const originalNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    await store.load();
+    assert.deepEqual(calls, ['get']);
+    const revision = store.getSnapshot().data.revision;
+
+    // The first twenty unchanged probes keep the base cadence.
+    for (let index = 0; index < 20; index += 1) {
+      now += 3000;
+      assert.equal(await store.poll(), true);
+    }
+    assert.equal(calls.filter((action) => action === 'probe').length, 20);
+    assert.equal(calls.filter((action) => action === 'get').length, 1);
+
+    // Past twenty quiet probes the store waits ten seconds between probes.
+    now += 3000;
+    assert.equal(await store.poll(), false);
+    now += 7000;
+    assert.equal(await store.poll(), true);
+
+    // A changed revision pulls the full snapshot once and resets the cadence.
+    server.change('create', { name: 'Later' });
+    now += 10_000;
+    assert.equal(await store.poll(), true);
+    assert.equal(calls.at(-1), 'get');
+    assert.notEqual(store.getSnapshot().data.revision, revision);
+
+    // A forced probe ignores the backoff window.
+    calls.length = 0;
+    assert.equal(await store.poll(true), true);
+    assert.deepEqual(calls, ['probe']);
+  } finally {
+    Date.now = originalNow;
+    store.dispose();
+  }
 });

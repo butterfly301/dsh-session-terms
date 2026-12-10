@@ -140,13 +140,14 @@ v0.2.2 中，首条消息发出前 `identity.keyFor(sessionId)` 返回 `session:
 保持向后兼容（未传 `scope` 时默认 `session`），扩展 `action` 枚举与载荷：
 
 - **读操作**：
-  - `get`：返回当前会话的聚合快照 `{ session, project, global, effective, permission, projectMeta }`；
+  - `get`：返回当前会话的聚合快照 `{ revision, expanded, permission, projectId, all, session, project, global, pendingApprovals }`。词条只在 `all` 中出现一次，`effective`、三层分组与各层词条列表由客户端从 `all` 推导；各层只带 `revision`；
   - `listWorkspaces`：返回 DSH 当前全部工作区列表及其术语数量与权限配置（供左侧栏使用）；
   - `getWorkspace`：读取指定 `projectId` 的术语库与权限（供左侧栏切换项目使用）。
 - **写操作**：
   - `create` / `update` / `delete` / `deleteMany` / `restore` / `clear` / `reorder`：均支持 `scope: 'session' | 'project' | 'global'` 及可选 `projectId`（左侧栏操作指定项目时传入）；
   - `move`：跨层迁移 `{ fromScope, fromProjectId?, toScope, toProjectId?, id, expectedVersion?, name, note, color }`；
   - `setExpanded`：仅作用于当前会话 `sessions` 表；
+  - 客户端可在任意命令上附带 `locale`，宿主据此本地化工具返回文案；
   - `setPermission`：更新当前项目（或无项目会话、或左侧栏指定项目）的 `agentPermission: 'deny' | 'ask' | 'allow'`；
   - `resolveApproval`：客户端提交插件审批卡片的结果 `{ approvalId, decision: 'approve' | 'reject', selectedIndexes?, reason? }`。
 
@@ -156,16 +157,18 @@ v0.2.2 中，首条消息发出前 `identity.keyFor(sessionId)` 返回 `session:
 
 1. **常驻只读工具 `session_terms_lookup`**（主 Agent 与子代理均注册）：
    - 参数：
-     - `query?: string`（按名称或备注模糊匹配）；
+     - `query?: string`（按空白切词，逐词模糊匹配名称与备注）；
      - `names?: string[]`（精确匹配名称列表）；
-     - `scope?: 'effective' | 'session' | 'project' | 'global'`（默认 `'effective'`）；
+     - `scope?: 'effective' | 'all' | 'session' | 'project' | 'global'`（默认 `'effective'`）；
      - `project?: string`（指定其他工作区 ID 或名称进行跨项目只读查询）；
-     - `listProjects?: boolean`（为 `true` 时返回当前所有工作区列表及词条数）。
-   - 返回：每条词条一行 JSON（含 `id`, `scope`, `name`, `note`, `color`），无匹配时返回本地化提示。
+     - `listProjects?: boolean`（为 `true` 时返回当前所有工作区列表及词条数）；
+     - `detail?: boolean`（为 `true` 时返回逐行 JSON，默认简要文本）；
+     - `limit?: number`（默认 20，超出部分汇总为一行）。
+   - 返回：默认简要档每条一行「名称: 备注」，备注内换行压成 ` / `、超长截断；`detail: true` 时改为逐行 JSON，字段为 `name`、`note`、`scope`，`color` 非空才出现，`shadowedBy` 被覆盖才出现；`id`、`version`、`order` 不进入 AI 面。无匹配时返回本地化提示。
 2. **动态写入工具组**（仅主 Agent 注册；若检测为子代理则永不注册）：
    - 当当前项目/会话权限为 `'deny'` 时，**卸载/不注册**写入工具，且 `session-terms:guidance` 使用只读版提示词；
    - 当权限切换为 `'ask'` 或 `'allow'` 时，**即时动态注册**以下 3 个工具，并刷新 `session-terms:guidance` 为可写版提示词（引导以用户指令为主、允许主动新增/更新、不主动删除、禁止绕过工具直接读写文件）：
-     - `session_terms_create`：`{ scope: 'session' | 'project' | 'global', items: [{ name, note?, color? }] }`（亦兼容单条平铺字段 `name`/`note`/`color`，内部统一归一化为数组；自动跳过目标层已存在同名项，返回 `{ created: [...], skipped: [...] }`）。
+     - `session_terms_create`：`{ scope: 'session' | 'project' | 'global', items: [{ name, note?, color? }] }`（亦兼容单条平铺字段 `name`/`note`/`color`，内部统一归一化为数组；自动跳过目标层已存在同名项，返回创建项的简要行与跳过的 JSON 行；其他层已有同名项时追加 `overrode` 行说明覆盖关系）。
      - `session_terms_update`：`{ scope, id?, name?, newName?, note?, color?, targetScope? }`（未传 `color` 保留原色，`null` 恢复默认色；`targetScope` 非空且与 `scope` 不同时走原子 `move`）。
      - `session_terms_delete`：`{ scope, id?, name? }`。
    - **写入边界校验**：若无关联工作区却传入 `scope: 'project'` 或 `targetScope: 'project'`，直接返回结构化错误提示改用 `session` 或 `global`。

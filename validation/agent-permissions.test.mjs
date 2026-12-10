@@ -89,7 +89,7 @@ test('每次审批：写入挂起并出现在快照中，同意后落盘', async
   assert.match(await writing, /审批术语/);
   const state = (await host.mainRequest('get')).state;
   assert.deepEqual(
-    state.terms.map((term) => term.name),
+    state.all.map((term) => term.name),
     ['审批术语'],
   );
 });
@@ -116,7 +116,7 @@ test('每次审批：拒绝后不写入并回传理由', async () => {
   const output = await writing;
   assert.match(output, /en:rejected/);
   assert.match(output, /不需要/);
-  assert.deepEqual((await host.mainRequest('get')).state.terms, []);
+  assert.deepEqual((await host.mainRequest('get')).state.all, []);
 });
 
 test('完全权限下直接写入，不再出现审批卡片', async () => {
@@ -129,7 +129,7 @@ test('完全权限下直接写入，不再出现审批卡片', async () => {
   assert.match(output, /全局词条/);
   const state = (await host.mainRequest('get')).state;
   assert.equal(state.pendingApprovals.length, 0);
-  assert.equal(state.global.terms.length, 1);
+  assert.equal(state.all.filter((term) => term.scope === 'global').length, 1);
   assert.equal(state.permission, 'allow');
 });
 
@@ -144,13 +144,13 @@ test('批量新增遇到同名自动跳过并只返回新建项与跳过项', as
     scope: 'session',
     items: [{ name: 'A' }, { name: 'B' }],
   });
-  const lines = output.split('\n').map((line) => JSON.parse(line));
+  const lines = output.split('\n');
   assert.deepEqual(
-    lines.filter((line) => !line.skipped).map((line) => line.name),
+    lines.filter((line) => !line.startsWith('{')),
     ['B'],
   );
   assert.deepEqual(
-    lines.filter((line) => line.skipped),
+    lines.filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)),
     [{ skipped: true, name: 'A', reason: 'duplicate-name' }],
   );
 
@@ -190,8 +190,12 @@ test('跨项目只读查询与工作区列举返回其他工作区词库，不�
   assert.equal(projects[0].projectId, 'ws-2');
   assert.equal(projects[0].termCount, 1);
   const read = await host.toolFor(host.mainAgent).execute({ project: 'ws-2' }, {});
-  assert.match(read, /"name":"P"/);
-  assert.match(read, /"scope":"project"/);
+  assert.equal(read, 'P: project note');
+  const detailed = await host
+    .toolFor(host.mainAgent)
+    .execute({ project: 'ws-2', detail: true }, {});
+  assert.match(detailed, /"name":"P"/);
+  assert.match(detailed, /"scope":"project"/);
   const missingProject = await host.toolFor(host.mainAgent).execute({ project: 'ws-missing' }, {});
   assert.match(missingProject, /en:projectNotFound/);
 });
@@ -219,7 +223,7 @@ test('每次审批：部分勾选只写入选中项，resolveApproval 返回已�
   );
   assert.equal(resolved.ok, true);
   assert.deepEqual(
-    resolved.state.terms.map((term) => term.name),
+    resolved.state.all.map((term) => term.name),
     ['Keep'],
   );
   const output = await writing;
@@ -245,9 +249,14 @@ test('session_terms_update 支持默认色重置、空格修剪、跨会话影�
     newName: '  Trimmed  ',
     color: null,
   });
-  const parsed = JSON.parse(updated);
+  assert.match(updated, /^Trimmed: n$/);
+  const parsed = JSON.parse(
+    await host
+      .toolFor(host.mainAgent, 'session_terms_lookup')
+      .execute({ names: ['Trimmed'], scope: 'session', detail: true }, {}),
+  );
   assert.equal(parsed.name, 'Trimmed');
-  assert.equal(parsed.color, null);
+  assert.equal(parsed.color, undefined);
 
   // Attempt to smuggle targetProjectId into another workspace must not write to ws-secret.
   await write(host, host.mainAgent, 'session_terms_update', {
@@ -276,7 +285,7 @@ test('session_terms_update 支持默认色重置、空格修剪、跨会话影�
     decision: 'approve',
   });
   const movedOut = await moving;
-  assert.equal(JSON.parse(movedOut).scope, 'global');
+  assert.match(movedOut, /^Trimmed: n$/);
 });
 
 test('session_terms_delete 审批、取消信号与缺少 scope 校验', async () => {
@@ -309,5 +318,5 @@ test('session_terms_delete 审批、取消信号与缺少 scope 校验', async (
     decision: 'approve',
   });
   assert.match(await deleting, /en:deletedOne/);
-  assert.equal((await host.mainRequest('get')).state.terms.length, 0);
+  assert.equal((await host.mainRequest('get')).state.all.length, 0);
 });

@@ -126,6 +126,7 @@ const zodDouble = `
 const schema = (validate = () => true) => ({
   parse(value) { if (!validate(value)) throw Error('schema validation details'); return value; },
   min(size) { return schema(value => validate(value) && value.length >= size); },
+  max(size) { return schema(value => validate(value) && value.length <= size); },
   length(size) { return schema(value => validate(value) && value.length === size); },
   regex(pattern) { return schema(value => validate(value) && pattern.test(value)); },
   int() { return this; }, positive() { return this; }, nonnegative() { return this; },
@@ -329,10 +330,7 @@ test('Host reads every description from the configured language without touching
     assert.equal(section.text, 'es:guidance');
     assert.equal(tool.description, 'es:lookupDescription');
     assert.deepEqual(tool.output.render({}, ''), [{ type: 'text', text: 'es:noMatches' }]);
-    assert.deepEqual(tool.output.render({}, 'one\ntwo'), [
-      { type: 'text', text: 'one' },
-      { type: 'text', text: 'two' },
-    ]);
+    assert.deepEqual(tool.output.render({}, 'one\ntwo'), [{ type: 'text', text: 'one\ntwo' }]);
     assert.equal(await tool.execute({}, {}), '');
     const result = JSON.parse(
       (await command.handler({ agent, rawInput: '{"action":"get"}' })).text,
@@ -350,7 +348,7 @@ test('Host command accepts atomic multi-delete and enforces revision and session
     for (const name of ['A', 'B', 'C'])
       result = await request({ action: 'create', payload: { name } });
     const before = result.state;
-    const ids = before.terms.slice(0, 2).map((term) => term.id);
+    const ids = before.all.slice(0, 2).map((term) => term.id);
     assert.deepEqual(
       await request({ sessionId: 'session-B', action: 'deleteMany', payload: { ids } }),
       { ok: false, code: 'session-mismatch' },
@@ -370,7 +368,7 @@ test('Host command accepts atomic multi-delete and enforces revision and session
     });
     assert.equal(deleted.ok, true);
     assert.deepEqual(
-      deleted.state.terms.map((term) => term.name),
+      deleted.state.all.map((term) => term.name),
       ['C'],
     );
     assert.equal(deleted.state.revision, before.revision + 1);
@@ -404,16 +402,18 @@ test('Host color commands preserve AI lookup output and return code-only validat
       );
     const created = await request('create', { name: 'colored', note: 'context', color: '#ABCDEF' });
     assert.equal(created.ok, true);
-    const entry = created.state.terms[0];
+    const entry = created.state.all[0];
     assert.equal(entry.color, '#abcdef');
-    const lookup = async () => JSON.parse((await tool.execute({}, {})).split('\n')[0]);
+    const lookup = async () =>
+      JSON.parse((await tool.execute({ detail: true }, {})).split('\n')[0]);
+    assert.equal(await tool.execute({}, {}), 'colored: context');
     const originalAI = await lookup();
     assert.equal(originalAI.name, 'colored');
     assert.equal(originalAI.note, 'context');
     assert.equal(originalAI.color, '#abcdef');
     const updated = await request('update', { ...entry, color: '#123456', expectedVersion: 1 });
     assert.equal(updated.ok, true);
-    assert.equal(updated.state.terms[0].version, 2);
+    assert.equal(updated.state.all[0].version, 2);
     // The lookup surface exposes the color, while the model-facing name and
     // note are the authority for context deduplication.
     const updatedAI = await lookup();
@@ -431,21 +431,21 @@ test('Host color commands preserve AI lookup output and return code-only validat
         code: 'invalid-color',
       },
     );
-    assert.deepEqual(await request('update', { ...updated.state.terms[0], color: '#123456\n' }), {
+    assert.deepEqual(await request('update', { ...updated.state.all[0], color: '#123456\n' }), {
       ok: false,
       code: 'invalid-color',
     });
     const reset = await request('update', {
-      ...updated.state.terms[0],
+      ...updated.state.all[0],
       color: null,
       expectedVersion: 2,
     });
-    assert.equal(reset.state.terms[0].color, null);
-    assert.equal(reset.state.terms[0].version, 3);
+    assert.equal(reset.state.all[0].color, null);
+    assert.equal(reset.state.all[0].version, 3);
     const resetAI = await lookup();
     assert.equal(resetAI.name, 'colored');
     assert.equal(resetAI.note, 'context');
-    assert.equal(resetAI.color, null);
+    assert.equal(resetAI.color, undefined);
   });
 });
 
@@ -513,19 +513,19 @@ test('Host shares one terms library across a conversation lineage and isolates o
 
     agent.session.id = 'session-fork';
     assert.deepEqual(
-      (await request('get')).state.terms.map((term) => term.name),
+      (await request('get')).state.all.map((term) => term.name),
       ['RightUpImage'],
     );
 
     assert.equal((await request('create', { name: '闪切' })).ok, true);
     agent.session.id = 'session-A';
     assert.deepEqual(
-      (await request('get')).state.terms.map((term) => term.name),
+      (await request('get')).state.all.map((term) => term.name),
       ['RightUpImage', '闪切'],
     );
 
     agent.session.id = 'session-other';
-    assert.deepEqual((await request('get')).state.terms, []);
+    assert.deepEqual((await request('get')).state.all, []);
   });
 });
 
@@ -539,6 +539,6 @@ test('Host keeps session-scoped libraries when no conversation opening is readab
 
     assert.equal((await request('create', { name: 'only-here' })).ok, true);
     agent.session.id = 'session-unreadable';
-    assert.deepEqual((await request('get')).state.terms, []);
+    assert.deepEqual((await request('get')).state.all, []);
   });
 });

@@ -50,9 +50,107 @@ export function createClientPlugin({ React, resources, styles }) {
       'remote.commands',
     ],
     apply(ctx) {
-      const request = createTermsRequest(ctx.remote.commands);
+      const request = createTermsRequest(ctx.remote.commands, () => {
+        try {
+          return ctx.locale.getSnapshot?.().active;
+        } catch {
+          return undefined;
+        }
+      });
       const registry = createTermsRegistry(request);
       const ui = createUiPrimitives(React, resources.errorCodes);
+
+      // Agent writes reach the browser through the Session event feed. Watching
+      // the feed keeps the dock in step without asking the host on a timer.
+      const watchers = new Map();
+      const isWriteTool = (name) =>
+        typeof name === 'string' &&
+        name.startsWith('session_terms_') &&
+        name !== 'session_terms_lookup';
+
+      function connectEvents(sessionId, entry) {
+        const source = ctx.sessions.binding(sessionId)?.eventSource;
+        if (!source || typeof source.subscribe !== 'function') return false;
+        entry.source = source;
+        const calls = new Set();
+        entry.unsubscribe = source.subscribe(() => {
+          let window;
+          try {
+            window = source.getSnapshot();
+          } catch {
+            return;
+          }
+          const change = window?.change;
+          const entries = Array.isArray(change?.entries)
+            ? change.entries
+            : change?.kind === 'replace'
+              ? (window.entries ?? [])
+              : [];
+          let hit = false;
+          for (const item of entries) {
+            if (item?.type !== 'event') continue;
+            const event = item.event;
+            if (event?.type === 'tool/call' && isWriteTool(event.data?.name)) {
+              calls.add(event.data.callId);
+              hit = true;
+            } else if (event?.type === 'tool/result') {
+              const callId = event.data?.message?.toolCallId;
+              if (callId !== undefined && calls.has(callId)) {
+                calls.delete(callId);
+                hit = true;
+              }
+            }
+          }
+          if (!hit) return;
+          for (const listener of entry.listeners) {
+            try {
+              listener();
+            } catch {
+              /* One listener must not break the feed for the others. */
+            }
+          }
+        });
+        return true;
+      }
+
+      function watchSession(sessionId, onChange) {
+        let entry = watchers.get(sessionId);
+        if (entry === undefined) {
+          entry = { listeners: new Set(), source: null, unsubscribe: null, timer: null };
+          watchers.set(sessionId, entry);
+          const attach = () => {
+            if (entry.source || entry.disposed) return;
+            if (!connectEvents(sessionId, entry)) return;
+            if (entry.timer) clearInterval(entry.timer);
+            entry.timer = null;
+          };
+          attach();
+          // The binding appears once the conversation retains the Session.
+          if (!entry.source) entry.timer = setInterval(attach, 2000);
+        }
+        entry.listeners.add(onChange);
+        return () => {
+          entry.listeners.delete(onChange);
+          if (entry.listeners.size > 0) return;
+          entry.disposed = true;
+          if (entry.timer) clearInterval(entry.timer);
+          entry.unsubscribe?.();
+          watchers.delete(sessionId);
+        };
+      }
+
+      ctx.effect(
+        () => () => {
+          for (const entry of watchers.values()) {
+            entry.disposed = true;
+            if (entry.timer) clearInterval(entry.timer);
+            entry.unsubscribe?.();
+          }
+          watchers.clear();
+        },
+        'session-terms: session event watchers',
+      );
+
       function useTerms(sessionId) {
         const store = registry.forSession(sessionId);
         const state = React.useSyncExternalStore(
@@ -60,6 +158,10 @@ export function createClientPlugin({ React, resources, styles }) {
           store.getSnapshot,
           store.getSnapshot,
         );
+        React.useEffect(() => {
+          if (!sessionId) return undefined;
+          return watchSession(sessionId, () => void store.load());
+        }, [sessionId, store]);
         return [state, store];
       }
       const TermEditor = createTermEditor({ React, useTerms, ui });
@@ -136,17 +238,20 @@ export function createClientPlugin({ React, resources, styles }) {
         return () => element.remove();
       }, 'session-terms: styles');
       ctx.effect(() => {
-        const refresh = () => {
+        const wake = () => {
+          if (document.visibilityState === 'visible') void registry.pollActive(true);
+        };
+        const tick = () => {
           if (document.visibilityState === 'visible') void registry.pollActive();
         };
-        window.addEventListener('focus', refresh);
-        document.addEventListener('visibilitychange', refresh);
-        // Agent writes have no client push channel; a short poll keeps the dock,
-        // the badge and the transcript coloring in step with the Host.
-        const timer = setInterval(refresh, 3000);
+        window.addEventListener('focus', wake);
+        document.addEventListener('visibilitychange', wake);
+        // A cheap revision probe on a half-second tick; each store owns its own
+        // backoff, and the Session event feed covers agent writes in between.
+        const timer = setInterval(tick, 500);
         return () => {
-          window.removeEventListener('focus', refresh);
-          document.removeEventListener('visibilitychange', refresh);
+          window.removeEventListener('focus', wake);
+          document.removeEventListener('visibilitychange', wake);
           clearInterval(timer);
         };
       }, 'session-terms: foreground refresh');

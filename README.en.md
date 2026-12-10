@@ -52,11 +52,11 @@ The host has no permanent session deletion, so lineage data is not cleaned up on
 
 ## How AI reads and writes terms
 
-**Read**: under every permission level the AI can call `session_terms_lookup` to read the effective terms of this conversation, filter by scope, list all workspaces, or read another workspace's library.
+**Read**: under every permission level the AI can call `session_terms_lookup`. It answers in brief form by default, one "name: note" line per term; `names` matches exact names, `query` splits on whitespace and matches every word against names and notes, and `limit` defaults to 20 with the remaining count summarized. `scope` defaults to the merged effective terms, may narrow to one layer, or use `all` for the three layers at once. Pass `detail: true` when preparing a write or answering about color, layer or overriding: each line becomes JSON with the name, note and scope, plus color and shadowedBy when they carry information. Host replies follow the interface language.
 
 **Write**: with ask or full permission the AI also gets `session_terms_create`, `session_terms_update` and `session_terms_delete`. Writes are limited to the current session, the current project and the global library; unrelated projects are never writable.
 
-**Approval**: under ask, a write parks and shows a card with the operation, target library, a before and after comparison, and the cross-session effect. Batch creates merge into one card with per-item checkboxes. A rejection may include a reason. The plugin's switch is independent of the DSH host permission mode: even when the host runs with full access, ask still waits for confirmation. Subagents are always read-only.
+**Approval**: under ask, a write parks and shows a card with the operation, target library, a before and after comparison, and the cross-session effect. Batch creates merge into one card with per-item checkboxes. A rejection may include a reason. The plugin's switch is independent of the DSH host permission mode: even when the host runs with full access, ask still waits for confirmation. Subagents are always read-only. When the name is absent in the target layer but present in another, the reply lists those candidate layers; creating a session term that overrides a same-name higher-layer term reports the override.
 
 **Context**: when a user message mentions a term, the plugin supplies its name and note, using the highest-priority definition. After an override appears or is removed, the next mention supplies the new effective definition.
 

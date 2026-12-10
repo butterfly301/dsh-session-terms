@@ -58,6 +58,12 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
     const allTerms = data?.all ?? [];
     const terms = scoped ? allTerms.filter((term) => term.scope === activeTab) : allTerms;
     const visible = terms.filter((term) => matches(term, query));
+    // The mixed view groups by layer, the way the dock's expanded bar does.
+    const groups = scoped
+      ? []
+      : ['session', 'project', 'global']
+          .map((scope) => [scope, visible.filter((term) => term.scope === scope)])
+          .filter(([, list]) => list.length > 0);
     const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
 
     function parentAvailable() {
@@ -244,7 +250,6 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
             'div',
             { className: 'st-row-name', style: { color: term.color ?? undefined } },
             term.name,
-            h('span', { className: 'st-row-scope' }, t(SCOPE_LABEL[termScope])),
             shadowedLabel
               ? h('span', { className: 'st-shadowed', title: shadowedLabel }, t('shadowed'))
               : null,
@@ -360,7 +365,16 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
         h(
           'ul',
           { className: 'st-list', 'aria-label': t('terms'), 'aria-busy': busy },
-          visible.map(renderRow),
+          scoped
+            ? visible.map(renderRow)
+            : groups.flatMap(([scope, list]) => [
+                h(
+                  'li',
+                  { key: `group:${scope}`, className: 'st-group-heading' },
+                  h('span', { className: 'st-group-label' }, t(SCOPE_LABEL[scope])),
+                ),
+                ...list.map(renderRow),
+              ]),
         ),
         data && !state.loading && !terms.length
           ? h('p', { className: 'st-manager-empty' }, scoped ? t('layerEmpty') : t('managerEmpty'))

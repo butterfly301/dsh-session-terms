@@ -33,36 +33,60 @@ function validTerms(terms) {
 
 function validData(data) {
   if (!data || !Number.isSafeInteger(data.revision) || data.revision < 0) return false;
-  // A legacy snapshot carries only one library; v0.3 hosts send the scoped
-  // shape. Both are accepted so the client can read either generation.
+  // A legacy snapshot carries only one library; newer hosts send scoped layers.
   if (!data.session) {
     return typeof data.expanded === 'boolean' && validTerms(data.terms);
   }
   if (
     typeof data.expanded !== 'boolean' ||
     !PERMISSIONS.includes(data.permission) ||
-    !validTerms(data.terms) ||
-    !validTerms(data.session?.terms) ||
-    !validTerms(data.global?.terms) ||
-    !(data.project === null || data.project === undefined || validTerms(data.project.terms)) ||
-    !Array.isArray(data.effective) ||
-    !data.groups ||
-    !Array.isArray(data.groups.session) ||
-    !Array.isArray(data.groups.project) ||
-    !Array.isArray(data.groups.global) ||
-    !Array.isArray(data.all)
+    !Number.isSafeInteger(data.session?.revision) ||
+    !Number.isSafeInteger(data.global?.revision) ||
+    !(
+      data.project === null ||
+      data.project === undefined ||
+      Number.isSafeInteger(data.project.revision)
+    )
   )
     return false;
-  const terms = [...data.session.terms, ...data.global.terms, ...(data.project?.terms ?? [])];
-  return terms.every((term) => Number.isSafeInteger(term.order));
+  // The scoped wire shapes: either the complete list alone, or that list beside
+  // the grouped view, without the per-layer term copies the client derives.
+  if (data.all !== undefined) {
+    return (
+      Array.isArray(data.all) &&
+      data.all.every((term) => SCOPES.includes(term.scope) && Number.isSafeInteger(term.order)) &&
+      (data.groups === undefined ||
+        (Array.isArray(data.groups.session) &&
+          Array.isArray(data.groups.project) &&
+          Array.isArray(data.groups.global) &&
+          validTerms(data.groups.session) &&
+          validTerms(data.groups.project) &&
+          validTerms(data.groups.global)))
+    );
+  }
+  // A host that still ships the full scoped snapshot.
+  return (
+    validTerms(data.terms) &&
+    validTerms(data.session.terms) &&
+    validTerms(data.global.terms) &&
+    (data.project === null || data.project === undefined || validTerms(data.project.terms)) &&
+    Array.isArray(data.effective) &&
+    Array.isArray(data.all)
+  );
 }
 
 const sorted = (terms) =>
   [...(terms ?? [])].sort((a, b) => a.order - b.order).map((term) => ({ ...term }));
 
+const bare = (term) => {
+  const { scope, shadowedBy, ...rest } = term;
+  return { ...rest };
+};
+
 /**
- * Normalize one aggregate snapshot: every term list arrives sorted, and the
- * effective/group/all views are recomputed when the host omits them.
+ * Normalize one aggregate snapshot into the client's full shape: every term
+ * list arrives sorted, and a trimmed payload re-derives the effective, group and
+ * per-layer lists from `groups` and `all`.
  */
 function normalized(state) {
   if (!state.session) {
@@ -83,24 +107,44 @@ function normalized(state) {
       pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : [],
     };
   }
-  const session = { revision: state.session.revision, terms: sorted(state.session.terms) };
-  const global = { revision: state.global.revision, terms: sorted(state.global.terms) };
-  const project = state.project
-    ? { revision: state.project.revision, terms: sorted(state.project.terms) }
-    : null;
+  const all = Array.isArray(state.all) ? state.all.map((term) => ({ ...term })) : [];
+  // `all` already orders session, project, global and each layer by order; a
+  // shadowed entry is exactly one the effective view omits.
+  const groups = state.groups
+    ? {
+        session: (state.groups.session ?? []).map((term) => ({ ...term })),
+        project: (state.groups.project ?? []).map((term) => ({ ...term })),
+        global: (state.groups.global ?? []).map((term) => ({ ...term })),
+      }
+    : {
+        session: all.filter((term) => term.scope === 'session').map((term) => ({ ...term })),
+        project: all
+          .filter((term) => term.scope === 'project' && term.shadowedBy === null)
+          .map((term) => ({ ...term })),
+        global: all
+          .filter((term) => term.scope === 'global' && term.shadowedBy === null)
+          .map((term) => ({ ...term })),
+      };
+  const effective = Array.isArray(state.effective)
+    ? state.effective.map((term) => ({ ...term }))
+    : all.filter((term) => !term.shadowedBy).map((term) => ({ ...term }));
+  const layer = (scope, record) => {
+    if (Array.isArray(record?.terms))
+      return { revision: record.revision, terms: sorted(record.terms) };
+    return {
+      revision: record?.revision ?? 0,
+      terms: sorted(all.filter((term) => term.scope === scope)).map(bare),
+    };
+  };
   return {
     ...state,
-    session,
-    global,
-    project,
-    terms: sorted(state.terms ?? state.effective ?? []),
-    effective: (state.effective ?? []).map((term) => ({ ...term })),
-    groups: {
-      session: (state.groups?.session ?? []).map((term) => ({ ...term })),
-      project: (state.groups?.project ?? []).map((term) => ({ ...term })),
-      global: (state.groups?.global ?? []).map((term) => ({ ...term })),
-    },
-    all: (state.all ?? []).map((term) => ({ ...term })),
+    session: layer('session', state.session),
+    project: state.project ? layer('project', state.project) : null,
+    global: layer('global', state.global),
+    terms: Array.isArray(state.terms) ? sorted(state.terms) : sorted(effective).map(bare),
+    effective,
+    groups,
+    all,
     pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : [],
   };
 }
@@ -180,7 +224,21 @@ function makeStore(sessionId, request, options, lifecycle) {
     pendingPoll = null,
     queuedRefresh = null,
     writing = false,
-    undoTimer;
+    undoTimer,
+    probeStreak = 0,
+    nextProbeAt = 0;
+  /** A quiet conversation probes slowly; any change or focus resets the cadence. */
+  const PROBE_BASE = 3000;
+  const PROBE_IDLE = 10000;
+  const PROBE_SLOW = 30000;
+  const PROBE_IDLE_AFTER = 20;
+  const PROBE_SLOW_AFTER = 80;
+  const probeDelay = (streak) =>
+    streak >= PROBE_SLOW_AFTER ? PROBE_SLOW : streak >= PROBE_IDLE_AFTER ? PROBE_IDLE : PROBE_BASE;
+  function resetProbe() {
+    probeStreak = 0;
+    nextProbeAt = 0;
+  }
   const listeners = new Set();
   const publish = (patch) => {
     if (!alive) return;
@@ -194,7 +252,7 @@ function makeStore(sessionId, request, options, lifecycle) {
       return { ok: false, code: 'transport' };
     }
   };
-  function load(allowWrite = false, preserveError = false) {
+  function load(allowWrite = false, preserveError = false, silent = false) {
     if (!alive) return Promise.resolve(false);
     if (writing && !allowWrite) {
       if (!queuedRefresh) {
@@ -216,6 +274,7 @@ function makeStore(sessionId, request, options, lifecycle) {
           validData(result.state) &&
           acceptableRevision(snapshot.data, result.state)
         ) {
+          resetProbe();
           publish({ data: normalized(result.state), ...(preserveError ? {} : { error: null }) });
           return true;
         }
@@ -223,11 +282,11 @@ function makeStore(sessionId, request, options, lifecycle) {
         return false;
       } finally {
         pendingLoad = null;
-        publish({ loading: false });
+        if (!silent) publish({ loading: false });
         lifecycle();
       }
     });
-    publish({ loading: true, ...(preserveError ? {} : { error: null }) });
+    if (!silent) publish({ loading: true, ...(preserveError ? {} : { error: null }) });
     lifecycle();
     return pendingLoad;
   }
@@ -254,25 +313,30 @@ function makeStore(sessionId, request, options, lifecycle) {
       };
     },
     load: () => load(),
-    poll() {
+    /**
+     * Ask the host for the library revision only. A changed revision pulls the
+     * full snapshot; an unchanged one costs one small reply.
+     * @param {boolean} [force] - probe now even when the backoff window is open.
+     */
+    poll(force = false) {
       if (!alive || writing || pendingLoad || pendingPoll || !snapshot.data)
         return Promise.resolve(false);
       pendingPoll = Promise.resolve().then(async () => {
         try {
-          const result = await call('get', {});
+          if (!force && Date.now() < nextProbeAt) return false;
+          const result = await call('probe', {});
           if (!alive || writing || !snapshot.data) return false;
-          if (
-            result?.ok === true &&
-            validData(result.state) &&
-            acceptableRevision(snapshot.data, result.state)
-          ) {
-            const next = normalized(result.state);
-            if (JSON.stringify(next) !== JSON.stringify(snapshot.data)) {
-              publish({ data: next });
-            }
-            return true;
+          if (result?.ok !== true || !Number.isSafeInteger(result.revision)) {
+            nextProbeAt = Date.now() + PROBE_BASE;
+            return false;
           }
-          return false;
+          if (result.revision !== snapshot.data.revision) {
+            resetProbe();
+            return await load(false, true, true);
+          }
+          probeStreak += 1;
+          nextProbeAt = Date.now() + probeDelay(probeStreak);
+          return true;
         } finally {
           pendingPoll = null;
           lifecycle();
@@ -415,13 +479,13 @@ export function createTermsRegistry(request, options = {}) {
           .map((entry) => entry.store.load()),
       );
     },
-    pollActive() {
+    pollActive(force = false) {
       if (disposed) return Promise.resolve([]);
       return Promise.all(
         [...entries.values()]
           .filter((entry) => entry.store.active())
           .map((entry) =>
-            entry.store.getSnapshot().data ? entry.store.poll() : entry.store.load(),
+            entry.store.getSnapshot().data ? entry.store.poll(force) : entry.store.load(),
           ),
       );
     },

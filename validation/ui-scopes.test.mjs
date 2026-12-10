@@ -52,6 +52,7 @@ function setupHarness(initialProjectId = 'ws-1') {
   const calls = [];
   const request = async (_sessionId, action, payload = {}) => {
     calls.push({ action, payload });
+    if (action === 'probe') return { ok: true, revision: repository.revision(context) };
     if (action === 'listWorkspaces') {
       return {
         ok: true,
@@ -166,22 +167,44 @@ test('Manager 单层标签页正确显示来源、覆盖标记、支持编辑删
   const mounted = await mount(React.createElement(Manager, { sessionId: 's1', onClose() {}, t }));
   await flush();
 
-  const globalTab = [...mounted.container.querySelectorAll('[role="tab"]')].find(
-    (tab) => tab.textContent === zh.ui.tabGlobal,
-  );
+  const tabs = [...mounted.container.querySelectorAll('[role="tab"]')];
+  const globalTab = tabs.find((tab) => tab.textContent === zh.ui.tabGlobal);
   await act(async () => {
     globalTab.click();
   });
-  const rows = [...mounted.container.querySelectorAll('.st-row')];
+  let rows = [...mounted.container.querySelectorAll('.st-row')];
   assert.equal(rows.length, 2);
+  // A single-layer tab already names the layer, so rows do not repeat it.
   assert.deepEqual(
-    rows.map((row) => row.querySelector('.st-row-scope')?.textContent),
-    [zh.ui.scopeGlobal, zh.ui.scopeGlobal],
+    rows.map((row) => row.querySelector('.st-row-scope')?.textContent ?? null),
+    [null, null],
   );
   assert.deepEqual(
     rows.map((row) => row.querySelector('.st-shadowed')?.textContent ?? null),
     [zh.ui.shadowed, null],
   );
+
+  // The mixed 全部 view labels each row's source layer.
+  const allTab = tabs.find((tab) => tab.textContent === zh.ui.tabAll);
+  await act(async () => {
+    allTab.click();
+  });
+  rows = [...mounted.container.querySelectorAll('.st-row')];
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    [...mounted.container.querySelectorAll('.st-group-heading .st-group-label')].map(
+      (label) => label.textContent,
+    ),
+    [zh.ui.scopeSession, zh.ui.scopeGlobal],
+  );
+  assert.deepEqual(
+    rows.map((row) => row.querySelector('.st-row-scope')?.textContent ?? null),
+    [null, null, null],
+  );
+  await act(async () => {
+    globalTab.click();
+  });
+  rows = [...mounted.container.querySelectorAll('.st-row')];
 
   // Edit button opens editor with global term.
   await act(async () => {
@@ -346,7 +369,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
 });
 
 test('Store poll 静默刷新不闪烁 loading、不清空错误，且切换工作区允许更小修订号', async () => {
-  const { repository, context, store } = setupHarness();
+  const { repository, context, store, calls } = setupHarness();
   await repository.call(context, 'create', { scope: 'project', name: 'P1' });
   await repository.call(context, 'create', { scope: 'project', name: 'P2' });
   const states = [];
@@ -355,9 +378,24 @@ test('Store poll 静默刷新不闪烁 loading、不清空错误，且切换工�
   states.length = 0;
   store.setError({ code: 'conflict' });
 
+  // An unchanged revision answers from the probe alone and publishes nothing.
+  states.length = 0;
+  calls.length = 0;
+  assert.equal(await store.poll(), true);
+  assert.deepEqual(
+    calls.map((item) => item.action),
+    ['probe'],
+  );
+  assert.equal(states.length, 0);
+
   await repository.call(context, 'create', { scope: 'global', name: 'G1' });
   states.length = 0;
-  await store.poll();
+  calls.length = 0;
+  await store.poll(true);
+  assert.deepEqual(
+    calls.map((item) => item.action),
+    ['probe', 'get'],
+  );
   assert.equal(
     states.some((item) => item.loading),
     false,

@@ -8,6 +8,7 @@ import {
   CREATE_TOOL,
   UPDATE_TOOL,
   DELETE_TOOL,
+  renderTermLine,
 } from './src/terms.mjs';
 import { TERM_COLOR_PATTERN, TERM_COLOR_LENGTH } from './src/color.mjs';
 import { installContextGate } from './src/context.mjs';
@@ -63,6 +64,7 @@ const commandInput = z
   .object({
     sessionId: z.string().min(1).optional(),
     action: z.enum([
+      'probe',
       'get',
       'getWorkspace',
       'listWorkspaces',
@@ -80,6 +82,7 @@ const commandInput = z
       'resolveApproval',
     ]),
     payload: z.record(z.string(), z.unknown()).optional(),
+    locale: z.string().min(1).max(64).optional(),
   })
   .strict();
 
@@ -99,17 +102,60 @@ async function readFirstUserMessage(ctx, sessionId) {
   }
 }
 
-function renderLines(value) {
-  return value ? value.split('\n').map((text) => ({ type: 'text', text })) : [];
+/**
+ * Model-facing tool text. The runtime concatenates a result's text blocks with
+ * nothing between them, so the whole reply stays in one block and keeps its own
+ * newlines; one block per line would run the lines together in the model view.
+ */
+function renderText(value) {
+  return value ? [{ type: 'text', text: value }] : [];
 }
 
-function entryLine(term, scope) {
+/**
+ * The command payload. Every term travels once in `all`, and the effective list,
+ * the per-layer groups and the layer lists are derivable from it, so only the
+ * complete view and the layer revisions ship.
+ */
+function wireState(state) {
+  return {
+    revision: state.revision,
+    expanded: state.expanded,
+    permission: state.permission,
+    projectId: state.projectId,
+    all: state.all,
+    session: { revision: state.session.revision },
+    project: state.project === null ? null : { revision: state.project.revision },
+    global: { revision: state.global.revision },
+  };
+}
+
+/** Entries one lookup lists before it summarizes the rest. */
+const LOOKUP_LIMIT = 20;
+
+/**
+ * One detailed entry: the identity the model needs to address a term, without
+ * storage-only fields. Optional fields appear only when they carry information.
+ */
+function detailEntry(term, scope) {
+  const entry = { name: term.name, note: term.note, scope };
+  if (term.color) entry.color = term.color;
+  if (term.shadowedBy) entry.shadowedBy = term.shadowedBy;
+  return JSON.stringify(entry);
+}
+
+/**
+ * The same-name terms another layer holds, so a failed lookup or write can name
+ * the layers the model has to choose between.
+ */
+function candidatesLine(scope, name, candidates) {
   return JSON.stringify({
-    id: term.id,
-    name: term.name,
-    note: term.note,
+    missing: true,
     scope,
-    color: term.color ?? null,
+    name,
+    candidates: candidates.map((term) => ({
+      scope: term.scope,
+      shadowedBy: term.shadowedBy ?? null,
+    })),
   });
 }
 
@@ -156,6 +202,9 @@ export async function apply(ctx) {
   });
   const attached = new Map();
   const contexts = new Map();
+  // The browser reports its active locale with each command; host results
+  // follow it so a Chinese session does not answer in English.
+  const sessionLocales = new Map();
   const migrated = new Set();
   let workspaceListSeen = false;
   let sessionsPruned = false;
@@ -308,12 +357,19 @@ export async function apply(ctx) {
         }
         if (input.sessionId !== undefined && input.sessionId !== agent.session.id)
           throw new TermsError('session-mismatch');
+        if (input.locale !== undefined) sessionLocales.set(agent.session.id, input.locale);
         const context = await contextFor(agent.session.id);
         const payload = input.payload ?? {};
         let result;
         switch (input.action) {
+          case 'probe':
+            result = { ok: true, revision: repository.revision(context) };
+            break;
           case 'get':
-            result = { ok: true, state: stateWithApprovals(context, repository.snapshot(context)) };
+            result = {
+              ok: true,
+              state: stateWithApprovals(context, wireState(repository.snapshot(context))),
+            };
             break;
           case 'listWorkspaces':
             await maintainWorkspaces();
@@ -340,7 +396,10 @@ export async function apply(ctx) {
           case 'resolveApproval':
             await approval.resolve(payload);
             synchronizeAll();
-            result = { ok: true, state: stateWithApprovals(context, repository.snapshot(context)) };
+            result = {
+              ok: true,
+              state: stateWithApprovals(context, wireState(repository.snapshot(context))),
+            };
             break;
           default:
             result = await repository.call(context, input.action, payload);
@@ -350,7 +409,7 @@ export async function apply(ctx) {
               input.action === 'move'
             )
               synchronizeAll();
-            if (result.state) result.state = stateWithApprovals(context, result.state);
+            if (result.state) result.state = stateWithApprovals(context, wireState(result.state));
         }
         return { kind: 'success', text: JSON.stringify(result) };
       } catch (error) {
@@ -399,14 +458,17 @@ export async function apply(ctx) {
     );
   }
 
-  function scopeLabel(scope) {
-    return t(`scope.${scope}`);
+  const tFor = (sessionId) => (key) =>
+    translate(resources, `host.${key}`, sessionLocales.get(sessionId));
+
+  function scopeLabel(sessionId, scope) {
+    return tFor(sessionId)(`scope.${scope}`);
   }
 
   function renderResult(snapshot, scope, names) {
     return snapshot.all
       .filter((term) => term.scope === scope && (names === undefined || names.includes(term.name)))
-      .map((term) => entryLine(term, term.scope))
+      .map((term) => renderTermLine(term))
       .join('\n');
   }
 
@@ -437,15 +499,19 @@ export async function apply(ctx) {
             note: { type: 'string' },
             color: nullableColorSchema,
           },
-          output: { schema: { type: 'string' }, render: (_args, value) => renderLines(value) },
+          output: { schema: { type: 'string' }, render: (_args, value) => renderText(value) },
           async execute(args, exec) {
             exec.signal?.throwIfAborted();
             const sessionId = sessionIdOf();
             const context = await contextFor(sessionId);
             const permission = repository.permissionOf(context).agentPermission;
-            if (permission === 'deny') return t('noPermission');
+            const tx = tFor(sessionId);
+            if (permission === 'deny') return tx('noPermission');
             const scope = requireScope(args.scope, context);
-            const items = normalizeItems(args);
+            // Host arguments arrive deep-frozen, so selection builds a new list
+            // instead of editing the one the caller handed over.
+            const requested = normalizeItems(args);
+            let selected = requested;
             let complete;
             if (permission === 'ask') {
               const decision = await approvalRequest(
@@ -453,9 +519,9 @@ export async function apply(ctx) {
                 {
                   action: 'create',
                   scope,
-                  scopeLabel: scopeLabel(scope),
-                  impact: scope === 'session' ? '' : t(`impact.${scope}`),
-                  items: items.map((item) => ({
+                  scopeLabel: scopeLabel(sessionId, scope),
+                  impact: scope === 'session' ? '' : tx(`impact.${scope}`),
+                  items: requested.map((item) => ({
                     name: String(item.name ?? ''),
                     note: String(item.note ?? ''),
                     color: item.color ?? null,
@@ -464,22 +530,28 @@ export async function apply(ctx) {
                 exec.signal,
               );
               if (decision.decision === 'reject')
-                return decision.reason ? `${t('rejected')}: ${decision.reason}` : t('rejected');
+                return decision.reason ? `${tx('rejected')}: ${decision.reason}` : tx('rejected');
               complete = decision.complete;
-              if (decision.selectedIndexes !== undefined) {
-                const selected = items.filter((_item, index) =>
+              if (decision.selectedIndexes !== undefined)
+                selected = requested.filter((_item, index) =>
                   decision.selectedIndexes.includes(index),
                 );
-                items.length = 0;
-                items.push(...selected);
-              }
             }
             try {
-              if (!items.length) return '';
-              const result = await repository.call(context, 'createMany', { scope, items });
+              if (!selected.length) return '';
+              const result = await repository.call(context, 'createMany', {
+                scope,
+                items: selected,
+              });
               const names = (result.created ?? []).filter(Boolean);
               const lines = [];
               if (names.length) lines.push(renderResult(result.state, scope, names));
+              for (const name of names) {
+                const other = result.state.all.find(
+                  (term) => term.name === name && term.scope !== scope,
+                );
+                if (other) lines.push(JSON.stringify({ overrode: { name, scope: other.scope } }));
+              }
               for (const skipped of result.skipped ?? [])
                 lines.push(
                   JSON.stringify({ skipped: true, name: skipped.name, reason: skipped.reason }),
@@ -506,23 +578,30 @@ export async function apply(ctx) {
             color: nullableColorSchema,
             targetScope: { type: 'string', enum: ['session', 'project', 'global'] },
           },
-          output: { schema: { type: 'string' }, render: (_args, value) => renderLines(value) },
+          output: { schema: { type: 'string' }, render: (_args, value) => renderText(value) },
           async execute(args, exec) {
             exec.signal?.throwIfAborted();
             const sessionId = sessionIdOf();
             const context = await contextFor(sessionId);
             const permission = repository.permissionOf(context).agentPermission;
-            if (permission === 'deny') return t('noPermission');
+            const tx = tFor(sessionId);
+            if (permission === 'deny') return tx('noPermission');
             const scope = requireScope(args.scope, context);
             const targetScope = args.targetScope ? scopeOf(args.targetScope, context) : scope;
-            const before = repository
-              .snapshot(context)
-              .all.find(
-                (term) =>
-                  term.scope === scope &&
-                  (args.id !== undefined ? term.id === args.id : term.name === args.name),
-              );
-            if (before === undefined) throw new TermsError('missing-term');
+            const snapshot = repository.snapshot(context);
+            const before = snapshot.all.find(
+              (term) =>
+                term.scope === scope &&
+                (args.id !== undefined ? term.id === args.id : term.name === args.name),
+            );
+            if (before === undefined) {
+              const candidates =
+                args.id === undefined && typeof args.name === 'string'
+                  ? snapshot.all.filter((term) => term.name === args.name)
+                  : [];
+              if (candidates.length > 0) return candidatesLine(scope, args.name, candidates);
+              throw new TermsError('missing-term');
+            }
             const nextName = (args.newName ?? before.name).trim();
             const impactScope =
               scope === 'global' || targetScope === 'global'
@@ -537,10 +616,11 @@ export async function apply(ctx) {
                 {
                   action: targetScope === scope ? 'update' : 'move',
                   scope,
-                  scopeLabel: scopeLabel(scope),
+                  scopeLabel: scopeLabel(sessionId, scope),
                   targetScope: targetScope === scope ? undefined : targetScope,
-                  targetScopeLabel: targetScope === scope ? undefined : scopeLabel(targetScope),
-                  impact: impactScope ? t(`impact.${impactScope}`) : '',
+                  targetScopeLabel:
+                    targetScope === scope ? undefined : scopeLabel(sessionId, targetScope),
+                  impact: impactScope ? tx(`impact.${impactScope}`) : '',
                   before: { name: before.name, note: before.note, color: before.color ?? null },
                   after: {
                     name: nextName,
@@ -551,7 +631,7 @@ export async function apply(ctx) {
                 exec.signal,
               );
               if (decision.decision === 'reject')
-                return decision.reason ? `${t('rejected')}: ${decision.reason}` : t('rejected');
+                return decision.reason ? `${tx('rejected')}: ${decision.reason}` : tx('rejected');
               complete = decision.complete;
             }
             try {
@@ -581,22 +661,29 @@ export async function apply(ctx) {
             id: { type: 'string' },
             name: { type: 'string' },
           },
-          output: { schema: { type: 'string' }, render: (_args, value) => renderLines(value) },
+          output: { schema: { type: 'string' }, render: (_args, value) => renderText(value) },
           async execute(args, exec) {
             exec.signal?.throwIfAborted();
             const sessionId = sessionIdOf();
             const context = await contextFor(sessionId);
             const permission = repository.permissionOf(context).agentPermission;
-            if (permission === 'deny') return t('noPermission');
+            const tx = tFor(sessionId);
+            if (permission === 'deny') return tx('noPermission');
             const scope = requireScope(args.scope, context);
-            const target = repository
-              .snapshot(context)
-              .all.find(
-                (term) =>
-                  term.scope === scope &&
-                  (args.id !== undefined ? term.id === args.id : term.name === args.name),
-              );
-            if (target === undefined) throw new TermsError('missing-term');
+            const snapshot = repository.snapshot(context);
+            const target = snapshot.all.find(
+              (term) =>
+                term.scope === scope &&
+                (args.id !== undefined ? term.id === args.id : term.name === args.name),
+            );
+            if (target === undefined) {
+              const candidates =
+                args.id === undefined && typeof args.name === 'string'
+                  ? snapshot.all.filter((term) => term.name === args.name)
+                  : [];
+              if (candidates.length > 0) return candidatesLine(scope, args.name, candidates);
+              throw new TermsError('missing-term');
+            }
             let complete;
             if (permission === 'ask') {
               const decision = await approvalRequest(
@@ -604,19 +691,19 @@ export async function apply(ctx) {
                 {
                   action: 'delete',
                   scope,
-                  scopeLabel: scopeLabel(scope),
-                  impact: scope === 'session' ? '' : t(`impact.${scope}`),
+                  scopeLabel: scopeLabel(sessionId, scope),
+                  impact: scope === 'session' ? '' : tx(`impact.${scope}`),
                   before: { name: target.name, note: target.note, color: target.color ?? null },
                 },
                 exec.signal,
               );
               if (decision.decision === 'reject')
-                return decision.reason ? `${t('rejected')}: ${decision.reason}` : t('rejected');
+                return decision.reason ? `${tx('rejected')}: ${decision.reason}` : tx('rejected');
               complete = decision.complete;
             }
             try {
               await repository.call(context, 'delete', { scope, id: target.id });
-              return t('deletedOne');
+              return tx('deletedOne');
             } finally {
               complete?.();
             }
@@ -643,18 +730,48 @@ export async function apply(ctx) {
           parameters: {
             query: { type: 'string' },
             names: { type: 'array', items: { type: 'string' } },
-            scope: { type: 'string', enum: ['effective', 'session', 'project', 'global'] },
+            scope: {
+              type: 'string',
+              enum: ['effective', 'all', 'session', 'project', 'global'],
+            },
             project: { type: 'string' },
             listProjects: { type: 'boolean' },
+            detail: { type: 'boolean' },
+            limit: { type: 'number' },
           },
           output: {
             schema: { type: 'string' },
             render: (_args, value) =>
-              value ? renderLines(value) : [{ type: 'text', text: t('noMatches') }],
+              value ? renderText(value) : [{ type: 'text', text: tFor(sessionId)('noMatches') }],
           },
-          async execute({ query, names, scope = 'effective', project, listProjects }, exec) {
+          async execute(
+            { query, names, scope = 'effective', project, listProjects, detail = false, limit },
+            exec,
+          ) {
             exec.signal?.throwIfAborted();
             const sessionId = agent.session.id;
+            const tokens =
+              typeof query === 'string'
+                ? query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+                : [];
+            const matches = (term) => {
+              if (names !== undefined && !names.includes(term.name)) return false;
+              if (tokens.length === 0) return true;
+              const haystack = `${term.name}\n${term.note}`.toLowerCase();
+              return tokens.every((token) => haystack.includes(token));
+            };
+            const cap = Number.isSafeInteger(limit) && limit > 0 ? limit : LOOKUP_LIMIT;
+            const render = (terms, scopeOfTerm) => {
+              const matched = terms.filter(matches);
+              const shown = matched.slice(0, cap);
+              const lines = shown.map((term) =>
+                detail ? detailEntry(term, scopeOfTerm(term)) : renderTermLine(term),
+              );
+              const rest = matched.length - shown.length;
+              if (rest > 0)
+                lines.push(tFor(sessionId)('moreResults').replace('{count}', String(rest)));
+              return lines.join('\n');
+            };
             if (listProjects) {
               const lines = listWorkspaceEntities().map((workspace) => {
                 const snapshot = repository.workspaceSnapshot(String(workspace.id));
@@ -670,28 +787,20 @@ export async function apply(ctx) {
               const workspace = listWorkspaceEntities().find(
                 (candidate) => String(candidate.id) === project || candidate.title === project,
               );
-              if (workspace === undefined) return t('projectNotFound');
+              if (workspace === undefined) return tFor(sessionId)('projectNotFound');
               const snapshot = repository.workspaceSnapshot(String(workspace.id));
-              let terms = snapshot.project.terms.map((term) => ({ ...term, scope: 'project' }));
-              if (names !== undefined) terms = terms.filter((term) => names.includes(term.name));
-              if (query)
-                terms = terms.filter(
-                  (term) => term.name.includes(query) || term.note.includes(query),
-                );
-              return terms.map((term) => entryLine(term, 'project')).join('\n');
+              const terms = snapshot.project.terms.map((term) => ({ ...term, scope: 'project' }));
+              return render(terms, () => 'project');
             }
             const context = await contextFor(sessionId);
             const snapshot = repository.snapshot(context);
-            let terms =
+            const terms =
               scope === 'effective'
                 ? snapshot.effective
-                : snapshot.all.filter((term) => term.scope === scope);
-            if (names !== undefined) terms = terms.filter((term) => names.includes(term.name));
-            if (query)
-              terms = terms.filter(
-                (term) => term.name.includes(query) || term.note.includes(query),
-              );
-            return terms.map((term) => entryLine(term, term.scope)).join('\n');
+                : scope === 'all'
+                  ? snapshot.all
+                  : snapshot.all.filter((term) => term.scope === scope);
+            return render(terms, (term) => term.scope);
           },
         }),
       );

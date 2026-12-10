@@ -208,16 +208,23 @@ export function createSidebar({ React, ui }) {
     useEffect(() => {
       void loadSelected();
     }, [selected, sessionId]);
-    // Agent writes have no client push channel; refresh the open page while it
-    // is visible so permissions and terms stay in step with the conversation.
+    // The open page refreshes on a slow timer and immediately when the window
+    // regains focus; local writes already refresh it from their own reply.
     useEffect(() => {
-      const timer = setInterval(() => {
+      const refresh = () => {
         if (document.visibilityState === 'visible' && !busy && !editor) {
           void loadList();
           void loadSelected({ silent: true });
         }
-      }, 3000);
-      return () => clearInterval(timer);
+      };
+      const timer = setInterval(refresh, 15000);
+      window.addEventListener('focus', refresh);
+      document.addEventListener('visibilitychange', refresh);
+      return () => {
+        clearInterval(timer);
+        window.removeEventListener('focus', refresh);
+        document.removeEventListener('visibilitychange', refresh);
+      };
     }, [selected, sessionId, busy, editor]);
 
     async function refreshAll() {

@@ -44,6 +44,30 @@ export function renderContext(term) {
   return term.note ? `${term.name}: ${term.note}` : term.name;
 }
 
+/** Longest note a brief listing shows before it truncates. */
+export const NOTE_PREVIEW_LIMIT = 400;
+
+/**
+ * Flatten a note for one-line listings: line breaks become a separator and an
+ * overlong note is cut so one term cannot flood the model context.
+ * @param {string} note - the stored note.
+ * @returns the single-line preview.
+ */
+export function previewNote(note) {
+  const flat = String(note ?? '').replace(/\s*\r?\n\s*/g, ' / ');
+  return flat.length > NOTE_PREVIEW_LIMIT ? `${flat.slice(0, NOTE_PREVIEW_LIMIT)}…` : flat;
+}
+
+/**
+ * One brief listing line: the shape the guidance promises for provided context.
+ * @param {{ name: string, note: string }} term - the term to render.
+ * @returns `name: note`, or the bare name when the note is empty.
+ */
+export function renderTermLine(term) {
+  const note = previewNote(term.note);
+  return note ? `${term.name}: ${note}` : term.name;
+}
+
 export function matchTerms(text, terms) {
   const ids = new Set(findTermOccurrences(text, terms).map((hit) => hit.term.id));
   return terms.filter((term) => ids.has(term.id));

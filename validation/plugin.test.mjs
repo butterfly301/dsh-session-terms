@@ -471,3 +471,69 @@ test('transport adapter normalizes missing commands, failed responses, and throw
   };
   assert.deepEqual(await createTermsRequest(malformed)('s', 'get'), { ok: false, code: 'failed' });
 });
+
+test('会话事件里的写入工具调用触发一次静默刷新', async () => {
+  const current = host();
+  const entries = [];
+  const listeners = new Set();
+  let change = { kind: 'replace', entries: [] };
+  const source = {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getSnapshot() {
+      return { change, entries };
+    },
+  };
+  const emit = (event) => {
+    const entry = { type: 'event', event };
+    entries.push(entry);
+    change = { kind: 'append', entries: [entry] };
+    for (const listener of listeners) listener();
+  };
+  current.ctx.sessions.binding = (id) => (id === 'session' ? { eventSource: source } : null);
+
+  createClientPlugin({
+    React,
+    resources: { dictionaries: {}, errorCodes: [] },
+    styles: '.st-root { color: red; }',
+  }).apply(current.ctx);
+  const Dock = current.slots.get('conversation.input.dock').Component;
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 10));
+  const gets = () => current.calls.filter((call) => call.raw.includes('"action":"get"')).length;
+
+  const mounted = await mount(
+    React.createElement(Dock, { sessionId: 'session', useSession: session, t: (key) => key }),
+  );
+  try {
+    await flush();
+    assert.equal(listeners.size, 1);
+    const baseline = gets();
+
+    await React.act(async () => {
+      emit({ type: 'tool/call', data: { name: 'session_terms_lookup', callId: 'lookup-1' } });
+    });
+    await flush();
+    assert.equal(gets(), baseline);
+
+    await React.act(async () => {
+      emit({ type: 'tool/call', data: { name: 'session_terms_create', callId: 'create-1' } });
+    });
+    await flush();
+    assert.equal(gets(), baseline + 1);
+
+    await React.act(async () => {
+      emit({
+        type: 'tool/result',
+        data: { message: { toolCallId: 'create-1', isError: false, content: [] } },
+      });
+    });
+    await flush();
+    assert.equal(gets(), baseline + 2);
+  } finally {
+    await mounted.unmount();
+    current.dispose();
+  }
+  assert.equal(listeners.size, 0);
+});

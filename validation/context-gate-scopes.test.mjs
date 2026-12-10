@@ -204,3 +204,52 @@ test('含冒号前缀的词条互不误判去重，且备注改回旧值仍会�
   assert.equal(d2.messages[0].content[0].text, 'foo: bar: baz');
   await gate.dispose();
 });
+
+test('简要文字行与截断后的预览行都参与上下文去重', async () => {
+  const longNote = `第一行\n第二行 ${'x'.repeat(500)}`;
+  const { agent, handlers, state } = fakeAgent([term('g1', 'Foo', longNote)]);
+  const gate = installContextGate(agent, () => state.terms);
+  state.messages = [
+    {
+      id: 'call',
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'call-1', name: 'session_terms_lookup', arguments: {} }],
+    },
+    {
+      id: 'result',
+      role: 'tool',
+      toolCallId: 'call-1',
+      isError: false,
+      // A brief listing flattened the note and cut it, exactly as lookup emits it.
+      content: [
+        {
+          type: 'text',
+          text: `Foo: ${longNote.replace(/\s*\r?\n\s*/g, ' / ').slice(0, 400)}…`,
+        },
+      ],
+    },
+  ];
+  assert.equal((await preStep(handlers, 'Foo')).messages.length, 0);
+  await gate.dispose();
+});
+
+test('多行文字块中任意一行命中即算已提供', async () => {
+  const { agent, handlers, state } = fakeAgent([term('g1', 'Foo', 'note')]);
+  const gate = installContextGate(agent, () => state.terms);
+  state.messages = [
+    {
+      id: 'call',
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'call-1', name: 'session_terms_lookup', arguments: {} }],
+    },
+    {
+      id: 'result',
+      role: 'tool',
+      toolCallId: 'call-1',
+      isError: false,
+      content: [{ type: 'text', text: 'Bar: other\nFoo: note' }],
+    },
+  ];
+  assert.equal((await preStep(handlers, 'Foo')).messages.length, 0);
+  await gate.dispose();
+});

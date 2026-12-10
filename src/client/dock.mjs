@@ -278,6 +278,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
           ref: anchorRef,
           className: 'st-root',
           'data-expanded': expanded,
+          'data-approvals': (data?.pendingApprovals?.length ?? 0) > 0,
           'aria-label': t('terms'),
           'aria-busy': busy,
         },

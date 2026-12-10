@@ -1,9 +1,15 @@
-/** The command bridge is UI-only; it never sends a model message. */
-export function createTermsRequest(commands) {
+/**
+ * The command bridge is UI-only; it never sends a model message. Each command
+ * reports the active browser locale so host-side tool results follow it.
+ */
+export function createTermsRequest(commands, activeLocale) {
   return async function request(sessionId, action, payload = {}) {
     try {
       if (typeof commands?.execute !== 'function') return { ok: false, code: 'transport' };
-      const raw = '/session-terms ' + JSON.stringify({ sessionId, action, payload });
+      const locale = typeof activeLocale === 'function' ? activeLocale() : undefined;
+      const raw =
+        '/session-terms ' +
+        JSON.stringify({ sessionId, action, payload, ...(locale ? { locale } : {}) });
       const response = await commands.execute(sessionId, raw, []);
       if (!response.ok || !response.value) return { ok: false, code: 'transport' };
       if (response.value.result.kind !== 'success') return { ok: false, code: 'failed' };

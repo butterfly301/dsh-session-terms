@@ -8,6 +8,7 @@
   }
 
   // src/client/state.mjs
+  var SCOPES = ["session", "project", "global"];
   var PERMISSIONS = ["deny", "ask", "allow"];
   function validTerms(terms) {
     if (!Array.isArray(terms)) return false;
@@ -26,46 +27,64 @@
     if (!data.session) {
       return typeof data.expanded === "boolean" && validTerms(data.terms);
     }
-    if (typeof data.expanded !== "boolean" || !PERMISSIONS.includes(data.permission) || !validTerms(data.terms) || !validTerms(data.session?.terms) || !validTerms(data.global?.terms) || !(data.project === null || data.project === void 0 || validTerms(data.project.terms)) || !Array.isArray(data.effective) || !data.groups || !Array.isArray(data.groups.session) || !Array.isArray(data.groups.project) || !Array.isArray(data.groups.global) || !Array.isArray(data.all))
+    if (typeof data.expanded !== "boolean" || !PERMISSIONS.includes(data.permission) || !Number.isSafeInteger(data.session?.revision) || !Number.isSafeInteger(data.global?.revision) || !(data.project === null || data.project === void 0 || Number.isSafeInteger(data.project.revision)))
       return false;
-    const terms = [...data.session.terms, ...data.global.terms, ...data.project?.terms ?? []];
-    return terms.every((term) => Number.isSafeInteger(term.order));
+    if (data.all !== void 0) {
+      return Array.isArray(data.all) && data.all.every((term) => SCOPES.includes(term.scope) && Number.isSafeInteger(term.order)) && (data.groups === void 0 || Array.isArray(data.groups.session) && Array.isArray(data.groups.project) && Array.isArray(data.groups.global) && validTerms(data.groups.session) && validTerms(data.groups.project) && validTerms(data.groups.global));
+    }
+    return validTerms(data.terms) && validTerms(data.session.terms) && validTerms(data.global.terms) && (data.project === null || data.project === void 0 || validTerms(data.project.terms)) && Array.isArray(data.effective) && Array.isArray(data.all);
   }
   var sorted = (terms) => [...terms ?? []].sort((a, b) => a.order - b.order).map((term) => ({ ...term }));
+  var bare = (term) => {
+    const { scope, shadowedBy, ...rest } = term;
+    return { ...rest };
+  };
   function normalized(state) {
     if (!state.session) {
       const terms = sorted(state.terms);
-      const effective = terms.map((term) => ({ ...term, scope: "session", shadowedBy: null }));
+      const effective2 = terms.map((term) => ({ ...term, scope: "session", shadowedBy: null }));
       return {
         ...state,
         terms,
         session: { revision: state.revision, terms },
         project: null,
         global: { revision: 0, terms: [] },
-        effective,
-        groups: { session: effective, project: [], global: [] },
-        all: effective,
+        effective: effective2,
+        groups: { session: effective2, project: [], global: [] },
+        all: effective2,
         permission: state.permission ?? "deny",
         projectId: null,
         pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
       };
     }
-    const session = { revision: state.session.revision, terms: sorted(state.session.terms) };
-    const global = { revision: state.global.revision, terms: sorted(state.global.terms) };
-    const project = state.project ? { revision: state.project.revision, terms: sorted(state.project.terms) } : null;
+    const all = Array.isArray(state.all) ? state.all.map((term) => ({ ...term })) : [];
+    const groups = state.groups ? {
+      session: (state.groups.session ?? []).map((term) => ({ ...term })),
+      project: (state.groups.project ?? []).map((term) => ({ ...term })),
+      global: (state.groups.global ?? []).map((term) => ({ ...term }))
+    } : {
+      session: all.filter((term) => term.scope === "session").map((term) => ({ ...term })),
+      project: all.filter((term) => term.scope === "project" && term.shadowedBy === null).map((term) => ({ ...term })),
+      global: all.filter((term) => term.scope === "global" && term.shadowedBy === null).map((term) => ({ ...term }))
+    };
+    const effective = Array.isArray(state.effective) ? state.effective.map((term) => ({ ...term })) : all.filter((term) => !term.shadowedBy).map((term) => ({ ...term }));
+    const layer = (scope, record) => {
+      if (Array.isArray(record?.terms))
+        return { revision: record.revision, terms: sorted(record.terms) };
+      return {
+        revision: record?.revision ?? 0,
+        terms: sorted(all.filter((term) => term.scope === scope)).map(bare)
+      };
+    };
     return {
       ...state,
-      session,
-      global,
-      project,
-      terms: sorted(state.terms ?? state.effective ?? []),
-      effective: (state.effective ?? []).map((term) => ({ ...term })),
-      groups: {
-        session: (state.groups?.session ?? []).map((term) => ({ ...term })),
-        project: (state.groups?.project ?? []).map((term) => ({ ...term })),
-        global: (state.groups?.global ?? []).map((term) => ({ ...term }))
-      },
-      all: (state.all ?? []).map((term) => ({ ...term })),
+      session: layer("session", state.session),
+      project: state.project ? layer("project", state.project) : null,
+      global: layer("global", state.global),
+      terms: Array.isArray(state.terms) ? sorted(state.terms) : sorted(effective).map(bare),
+      effective,
+      groups,
+      all,
       pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
     };
   }
@@ -120,7 +139,17 @@
       undo: null,
       editorRequest: null
     };
-    let alive = true, pendingLoad = null, pendingPoll = null, queuedRefresh = null, writing = false, undoTimer;
+    let alive = true, pendingLoad = null, pendingPoll = null, queuedRefresh = null, writing = false, undoTimer, probeStreak = 0, nextProbeAt = 0;
+    const PROBE_BASE = 3e3;
+    const PROBE_IDLE = 1e4;
+    const PROBE_SLOW = 3e4;
+    const PROBE_IDLE_AFTER = 20;
+    const PROBE_SLOW_AFTER = 80;
+    const probeDelay = (streak) => streak >= PROBE_SLOW_AFTER ? PROBE_SLOW : streak >= PROBE_IDLE_AFTER ? PROBE_IDLE : PROBE_BASE;
+    function resetProbe() {
+      probeStreak = 0;
+      nextProbeAt = 0;
+    }
     const listeners = /* @__PURE__ */ new Set();
     const publish = (patch) => {
       if (!alive) return;
@@ -134,7 +163,7 @@
         return { ok: false, code: "transport" };
       }
     };
-    function load(allowWrite = false, preserveError = false) {
+    function load(allowWrite = false, preserveError = false, silent = false) {
       if (!alive) return Promise.resolve(false);
       if (writing && !allowWrite) {
         if (!queuedRefresh) {
@@ -152,6 +181,7 @@
           const result = await call("get", {});
           if (!alive) return false;
           if (result?.ok === true && validData(result.state) && acceptableRevision(snapshot.data, result.state)) {
+            resetProbe();
             publish({ data: normalized(result.state), ...preserveError ? {} : { error: null } });
             return true;
           }
@@ -159,11 +189,11 @@
           return false;
         } finally {
           pendingLoad = null;
-          publish({ loading: false });
+          if (!silent) publish({ loading: false });
           lifecycle();
         }
       });
-      publish({ loading: true, ...preserveError ? {} : { error: null } });
+      if (!silent) publish({ loading: true, ...preserveError ? {} : { error: null } });
       lifecycle();
       return pendingLoad;
     }
@@ -191,21 +221,30 @@
         };
       },
       load: () => load(),
-      poll() {
+      /**
+       * Ask the host for the library revision only. A changed revision pulls the
+       * full snapshot; an unchanged one costs one small reply.
+       * @param {boolean} [force] - probe now even when the backoff window is open.
+       */
+      poll(force = false) {
         if (!alive || writing || pendingLoad || pendingPoll || !snapshot.data)
           return Promise.resolve(false);
         pendingPoll = Promise.resolve().then(async () => {
           try {
-            const result = await call("get", {});
+            if (!force && Date.now() < nextProbeAt) return false;
+            const result = await call("probe", {});
             if (!alive || writing || !snapshot.data) return false;
-            if (result?.ok === true && validData(result.state) && acceptableRevision(snapshot.data, result.state)) {
-              const next = normalized(result.state);
-              if (JSON.stringify(next) !== JSON.stringify(snapshot.data)) {
-                publish({ data: next });
-              }
-              return true;
+            if (result?.ok !== true || !Number.isSafeInteger(result.revision)) {
+              nextProbeAt = Date.now() + PROBE_BASE;
+              return false;
             }
-            return false;
+            if (result.revision !== snapshot.data.revision) {
+              resetProbe();
+              return await load(false, true, true);
+            }
+            probeStreak += 1;
+            nextProbeAt = Date.now() + probeDelay(probeStreak);
+            return true;
           } finally {
             pendingPoll = null;
             lifecycle();
@@ -337,11 +376,11 @@
           [...entries.values()].filter((entry) => entry.store.active()).map((entry) => entry.store.load())
         );
       },
-      pollActive() {
+      pollActive(force = false) {
         if (disposed) return Promise.resolve([]);
         return Promise.all(
           [...entries.values()].filter((entry) => entry.store.active()).map(
-            (entry) => entry.store.getSnapshot().data ? entry.store.poll() : entry.store.load()
+            (entry) => entry.store.getSnapshot().data ? entry.store.poll(force) : entry.store.load()
           )
         );
       },
@@ -356,11 +395,12 @@
   }
 
   // src/client/host.mjs
-  function createTermsRequest(commands) {
+  function createTermsRequest(commands, activeLocale) {
     return async function request(sessionId, action, payload = {}) {
       try {
         if (typeof commands?.execute !== "function") return { ok: false, code: "transport" };
-        const raw = "/session-terms " + JSON.stringify({ sessionId, action, payload });
+        const locale = typeof activeLocale === "function" ? activeLocale() : void 0;
+        const raw = "/session-terms " + JSON.stringify({ sessionId, action, payload, ...locale ? { locale } : {} });
         const response = await commands.execute(sessionId, raw, []);
         if (!response.ok || !response.value) return { ok: false, code: "transport" };
         if (response.value.result.kind !== "success") return { ok: false, code: "failed" };
@@ -1482,6 +1522,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const allTerms = data?.all ?? [];
       const terms = scoped ? allTerms.filter((term) => term.scope === activeTab) : allTerms;
       const visible = terms.filter((term) => matches(term, query));
+      const groups = scoped ? [] : ["session", "project", "global"].map((scope) => [scope, visible.filter((term) => term.scope === scope)]).filter(([, list]) => list.length > 0);
       const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
       function parentAvailable() {
         const snapshot = store.getSnapshot();
@@ -1635,7 +1676,6 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               "div",
               { className: "st-row-name", style: { color: term.color ?? void 0 } },
               term.name,
-              h("span", { className: "st-row-scope" }, t(SCOPE_LABEL[termScope])),
               shadowedLabel ? h("span", { className: "st-shadowed", title: shadowedLabel }, t("shadowed")) : null
             ),
             h("div", { className: "st-row-note" }, term.note || t("noNote"))
@@ -1734,7 +1774,14 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           h(
             "ul",
             { className: "st-list", "aria-label": t("terms"), "aria-busy": busy },
-            visible.map(renderRow)
+            scoped ? visible.map(renderRow) : groups.flatMap(([scope, list]) => [
+              h(
+                "li",
+                { key: `group:${scope}`, className: "st-group-heading" },
+                h("span", { className: "st-group-label" }, t(SCOPE_LABEL[scope]))
+              ),
+              ...list.map(renderRow)
+            ])
           ),
           data && !state.loading && !terms.length ? h("p", { className: "st-manager-empty" }, scoped ? t("layerEmpty") : t("managerEmpty")) : data && !state.loading && !visible.length ? h("p", { className: "st-manager-empty" }, t("noResults")) : null,
           selecting ? h(
@@ -2520,6 +2567,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             ref: anchorRef,
             className: "st-root",
             "data-expanded": expanded,
+            "data-approvals": (data?.pendingApprovals?.length ?? 0) > 0,
             "aria-label": t("terms"),
             "aria-busy": busy
           },
@@ -2860,13 +2908,20 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         void loadSelected();
       }, [selected, sessionId]);
       useEffect(() => {
-        const timer = setInterval(() => {
+        const refresh = () => {
           if (document.visibilityState === "visible" && !busy && !editor) {
             void loadList();
             void loadSelected({ silent: true });
           }
-        }, 3e3);
-        return () => clearInterval(timer);
+        };
+        const timer = setInterval(refresh, 15e3);
+        window.addEventListener("focus", refresh);
+        document.addEventListener("visibilitychange", refresh);
+        return () => {
+          clearInterval(timer);
+          window.removeEventListener("focus", refresh);
+          document.removeEventListener("visibilitychange", refresh);
+        };
       }, [selected, sessionId, busy, editor]);
       async function refreshAll() {
         await loadList();
@@ -3164,9 +3219,91 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         "remote.commands"
       ],
       apply(ctx) {
-        const request = createTermsRequest(ctx.remote.commands);
+        const request = createTermsRequest(ctx.remote.commands, () => {
+          try {
+            return ctx.locale.getSnapshot?.().active;
+          } catch {
+            return void 0;
+          }
+        });
         const registry = createTermsRegistry(request);
         const ui = createUiPrimitives(React, resources.errorCodes);
+        const watchers = /* @__PURE__ */ new Map();
+        const isWriteTool = (name) => typeof name === "string" && name.startsWith("session_terms_") && name !== "session_terms_lookup";
+        function connectEvents(sessionId, entry) {
+          const source = ctx.sessions.binding(sessionId)?.eventSource;
+          if (!source || typeof source.subscribe !== "function") return false;
+          entry.source = source;
+          const calls = /* @__PURE__ */ new Set();
+          entry.unsubscribe = source.subscribe(() => {
+            let window2;
+            try {
+              window2 = source.getSnapshot();
+            } catch {
+              return;
+            }
+            const change = window2?.change;
+            const entries = Array.isArray(change?.entries) ? change.entries : change?.kind === "replace" ? window2.entries ?? [] : [];
+            let hit = false;
+            for (const item of entries) {
+              if (item?.type !== "event") continue;
+              const event = item.event;
+              if (event?.type === "tool/call" && isWriteTool(event.data?.name)) {
+                calls.add(event.data.callId);
+                hit = true;
+              } else if (event?.type === "tool/result") {
+                const callId = event.data?.message?.toolCallId;
+                if (callId !== void 0 && calls.has(callId)) {
+                  calls.delete(callId);
+                  hit = true;
+                }
+              }
+            }
+            if (!hit) return;
+            for (const listener of entry.listeners) {
+              try {
+                listener();
+              } catch {
+              }
+            }
+          });
+          return true;
+        }
+        function watchSession(sessionId, onChange) {
+          let entry = watchers.get(sessionId);
+          if (entry === void 0) {
+            entry = { listeners: /* @__PURE__ */ new Set(), source: null, unsubscribe: null, timer: null };
+            watchers.set(sessionId, entry);
+            const attach = () => {
+              if (entry.source || entry.disposed) return;
+              if (!connectEvents(sessionId, entry)) return;
+              if (entry.timer) clearInterval(entry.timer);
+              entry.timer = null;
+            };
+            attach();
+            if (!entry.source) entry.timer = setInterval(attach, 2e3);
+          }
+          entry.listeners.add(onChange);
+          return () => {
+            entry.listeners.delete(onChange);
+            if (entry.listeners.size > 0) return;
+            entry.disposed = true;
+            if (entry.timer) clearInterval(entry.timer);
+            entry.unsubscribe?.();
+            watchers.delete(sessionId);
+          };
+        }
+        ctx.effect(
+          () => () => {
+            for (const entry of watchers.values()) {
+              entry.disposed = true;
+              if (entry.timer) clearInterval(entry.timer);
+              entry.unsubscribe?.();
+            }
+            watchers.clear();
+          },
+          "session-terms: session event watchers"
+        );
         function useTerms(sessionId) {
           const store = registry.forSession(sessionId);
           const state = React.useSyncExternalStore(
@@ -3174,6 +3311,10 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             store.getSnapshot,
             store.getSnapshot
           );
+          React.useEffect(() => {
+            if (!sessionId) return void 0;
+            return watchSession(sessionId, () => void store.load());
+          }, [sessionId, store]);
           return [state, store];
         }
         const TermEditor = createTermEditor({ React, useTerms, ui });
@@ -3241,15 +3382,18 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           return () => element.remove();
         }, "session-terms: styles");
         ctx.effect(() => {
-          const refresh = () => {
+          const wake = () => {
+            if (document.visibilityState === "visible") void registry.pollActive(true);
+          };
+          const tick = () => {
             if (document.visibilityState === "visible") void registry.pollActive();
           };
-          window.addEventListener("focus", refresh);
-          document.addEventListener("visibilitychange", refresh);
-          const timer = setInterval(refresh, 3e3);
+          window.addEventListener("focus", wake);
+          document.addEventListener("visibilitychange", wake);
+          const timer = setInterval(tick, 500);
           return () => {
-            window.removeEventListener("focus", refresh);
-            document.removeEventListener("visibilitychange", refresh);
+            window.removeEventListener("focus", wake);
+            document.removeEventListener("visibilitychange", wake);
             clearInterval(timer);
           };
         }, "session-terms: foreground refresh");
@@ -3309,7 +3453,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   var session_terms_locales_default = { "dictionaries": { "en": { "terms": "Terms", "add": "Add", "manage": "Manage", "expand": "Expand terms", "collapse": "Collapse terms", "search": "Search terms and notes", "name": "Term", "note": "Note", "color": "Text color", "defaultColor": "Default color", "colorPreview": "Preview", "colorPicker": "Color picker", "colorPresets": "Preset colors", "colorSaturationValue": "Saturation and value", "colorSvKeyboard": "Use Left and Right to adjust saturation, Up and Down to adjust value. Hold Shift for larger steps.", "closeColorPicker": "Close color picker", "customColor": "Custom color", "colorHue": "Hue", "colorSaturation": "Saturation", "colorValue": "Value", "colorRed": "Red", "colorGreen": "Green", "colorBlue": "Blue", "colorRedValue": "Red value", "colorGreenValue": "Green value", "colorBlueValue": "Blue value", "colorHex": "Hex", "colorHexInvalid": "Enter six hexadecimal digits, such as #2868B4.", "noNote": "No note", "managerEmpty": "You haven’t added any terms yet~", "noResults": "No matching terms", "edit": "Edit", "remove": "Delete", "multiSelect": "Select multiple", "exitMultiSelect": "Exit selection mode", "selectAll": "Select all", "deselectAll": "Deselect all", "selectTerm": "Select", "deselectTerm": "Deselect", "selected": "Selected:", "deleteSelected": "Delete selected terms", "deleteSelectedTitle": "Delete selected terms?", "deleteSelectedDetail": "The selected terms and their notes will be deleted. This cannot be undone.", "confirmDelete": "Confirm deletion", "editorConflict": "This term changed elsewhere. Your draft is kept. Load the latest content before editing again.", "editorMissing": "This term was deleted. Load the latest content to save your retained draft as a new term.", "reloadLatest": "Load latest content", "noRemainingSelection": "No selected terms remain.", "clear": "Clear term library", "clearTitle": "Clear this session’s term library?", "clearDetail": "All terms and notes will be deleted. This cannot be undone.", "cancel": "Cancel", "save": "Save", "close": "Close", "addTitle": "Add term", "editTitle": "Edit term", "manageTitle": "Term library", "required": "Enter a term name", "duplicate": "Opened the existing term and kept its note", "deleted": "Term deleted", "undo": "Undo", "loading": "Loading terms", "retry": "Retry", "transport": "The term service is not connected", "failed": "The term operation failed", "invalid": "The term service returned invalid data", "insertFailed": "The term could not be inserted. Your draft is unchanged. Choose an insertion point and try again.", "quoteText": "Quote text", "pin": "Save as term", "selectionExpired": "The selection expired. Select the text again.", "drag": "Drag to reorder terms", "busy": "Saving", "total": "Total terms", "scopes": "Scope", "scopeAll": "All", "scopeLocked": "This session has no workspace, so project terms are unavailable.", "underlyingExists": "A term with this name exists in the project or global library. A session override will be created.", "editOriginal": "Edit the original term", "shadowed": "Overridden", "shadowedBySession": "Overridden by a session term", "shadowedByProject": "Overridden by a project term", "permissionBadge": "Agent permission", "permissionDeny": "Read Only", "permissionAsk": "Ask before each change", "permissionAllow": "Full permission", "permissionHint": "Controls whether AI can write to the term library", "tabAll": "All", "tabSession": "Session", "tabProject": "Project", "tabGlobal": "Global", "clearScopeTitle": "Clear this scope?", "clearScopeDetail": "All terms and notes in this scope will be deleted. This cannot be undone.", "sidebarTitle": "Term library", "sidebarGlobal": "Global library", "sidebarWorkspaces": "Workspaces", "sidebarEmptyWorkspaces": "No workspaces yet", "sidebarSelectHint": "Choose the global library or a workspace on the left to manage terms.", "approvalTitle": "AI requests a term library change", "approvalApprove": "Approve", "approvalReject": "Reject", "approvalReason": "Reason for rejection, optional", "approvalSelectAll": "Select all", "approvalSelected": "Selected", "approvalCreate": "Create", "approvalUpdate": "Update", "approvalDelete": "Delete", "approvalMove": "Move", "approvalBefore": "Before", "approvalAfter": "After", "approvalTarget": "Target scope", "approvalWaiting": "Waiting for approval", "layerEmpty": "No terms in this scope", "projectTitle": "Project", "moveTitle": "Move to another scope", "impactProject": "Changes to the project library affect every session in this project.", "impactGlobal": "Changes to the global library affect every session.", "scopeSession": "Session", "scopeProject": "Project", "scopeGlobal": "Global", "errors.invalid-name": "Enter a term name.", "errors.invalid-note": "The note must be text.", "errors.invalid-color": "Choose a valid color.", "errors.duplicate-name": "This name already exists. Edit the existing term.", "errors.missing-term": "This term was deleted. Refresh and try again.", "errors.conflict": "The term library changed in another window. Refresh and try again.", "errors.invalid-restore": "This term cannot be restored.", "errors.duplicate-id": "This term has already been restored.", "errors.invalid-selection": "Select one or more valid terms and try again.", "errors.invalid-order": "The term list changed. Refresh before reordering.", "errors.invalid-expanded": "The expanded state is invalid.", "errors.unknown-action": "This term operation is not supported.", "errors.invalid-session": "The session identifier is missing.", "errors.session-mismatch": "You cannot modify another session’s term library.", "errors.invalid-request": "The term request is invalid.", "errors.operation-failed": "The term operation failed. Try again.", "errors.no-project": "This session has no workspace, so project terms are unavailable.", "errors.unknown-scope": "That term scope is invalid.", "errors.invalid-permission": "That permission setting is invalid.", "errors.invalid-workspace-list": "The workspace list was invalid, so cleanup was skipped.", "errors.invalid-session-list": "The session list was invalid, so cleanup was skipped.", "errors.missing-approval": "This approval request is no longer pending.", "errors.approval-cancelled": "The approval was cancelled.", "errors.invalid-move": "A term cannot move to the same scope.", "errors.unsupported-action": "This scope does not support that operation." }, "zh": { "terms": "术语", "add": "新增", "manage": "管理", "expand": "展开术语", "collapse": "收起术语", "search": "搜索术语和备注", "name": "术语", "note": "备注", "color": "文字颜色", "defaultColor": "默认颜色", "colorPreview": "预览", "colorPicker": "颜色选择器", "colorPresets": "预设颜色", "colorSaturationValue": "饱和度与明度", "colorSvKeyboard": "左右方向键调整饱和度，上下方向键调整明度，按住 Shift 可加大步幅。", "closeColorPicker": "关闭颜色选择器", "customColor": "自定义颜色", "colorHue": "色相", "colorSaturation": "饱和度", "colorValue": "明度", "colorRed": "红色", "colorGreen": "绿色", "colorBlue": "蓝色", "colorRedValue": "红色数值", "colorGreenValue": "绿色数值", "colorBlueValue": "蓝色数值", "colorHex": "十六进制", "colorHexInvalid": "请输入六位十六进制颜色，例如 #2868B4。", "noNote": "暂无备注", "managerEmpty": "您还没有添加术语哦~", "noResults": "没有匹配的术语", "edit": "编辑", "remove": "删除", "multiSelect": "多选", "exitMultiSelect": "退出多选", "selectAll": "全选", "deselectAll": "取消全选", "selectTerm": "选中", "deselectTerm": "取消选中", "selected": "已选", "deleteSelected": "删除所选术语", "deleteSelectedTitle": "删除所选术语？", "deleteSelectedDetail": "所选术语及备注将被删除，此操作无法撤销。", "confirmDelete": "确认删除", "editorConflict": "该术语已在其他位置修改，草稿已保留。请载入最新内容后重新编辑。", "editorMissing": "该术语已被删除。载入最新内容后，可将保留的草稿另存为新术语。", "reloadLatest": "载入最新内容", "noRemainingSelection": "所选术语均已不存在。", "clear": "清空术语库", "clearTitle": "清空当前会话的术语库？", "clearDetail": "全部术语和备注都将被删除，此操作无法撤销。", "cancel": "取消", "save": "保存", "close": "关闭", "addTitle": "新增术语", "editTitle": "编辑术语", "manageTitle": "术语库", "required": "请输入术语名称", "duplicate": "已打开同名术语，原备注已保留", "deleted": "术语已删除", "undo": "撤销", "loading": "正在读取术语", "retry": "重试", "transport": "术语服务尚未连接", "failed": "术语操作失败", "invalid": "术语服务返回了无效数据", "insertFailed": "未能插入术语，草稿已保留。请重新选择插入位置后重试。", "quoteText": "引用文本", "pin": "收录为术语", "selectionExpired": "选区已失效，请重新选择文字", "drag": "拖动调整术语顺序", "busy": "正在保存", "total": "术语总数", "scopes": "作用域", "scopeAll": "全部", "scopeLocked": "当前会话没有工作区，无法使用项目级术语。", "underlyingExists": "项目级或全局级已有同名术语，将新建会话级覆盖词条。", "editOriginal": "编辑原词条", "shadowed": "已被覆盖", "shadowedBySession": "被会话级词条覆盖", "shadowedByProject": "被项目级词条覆盖", "permissionBadge": "Agent 权限", "permissionDeny": "仅可查看", "permissionAsk": "每次修改需审批", "permissionAllow": "完全权限", "permissionHint": "控制 AI 能否写入术语库", "tabAll": "全部", "tabSession": "会话", "tabProject": "项目", "tabGlobal": "全局", "clearScopeTitle": "清空本层术语？", "clearScopeDetail": "该层的全部术语和备注都将被删除，此操作无法撤销。", "sidebarTitle": "术语库", "sidebarGlobal": "全局术语库", "sidebarWorkspaces": "工作区", "sidebarEmptyWorkspaces": "尚无工作区", "sidebarSelectHint": "选择左侧的全局或工作区来管理术语。", "approvalTitle": "AI 请求修改术语库", "approvalApprove": "同意", "approvalReject": "拒绝", "approvalReason": "拒绝理由，可留空", "approvalSelectAll": "全选", "approvalSelected": "已选", "approvalCreate": "新增", "approvalUpdate": "修改", "approvalDelete": "删除", "approvalMove": "迁移", "approvalBefore": "修改前", "approvalAfter": "修改后", "approvalTarget": "目标层级", "approvalWaiting": "等待审批", "layerEmpty": "该层暂无术语", "projectTitle": "项目", "moveTitle": "迁移到其他层级", "impactProject": "项目术语库变更将对本项目所有会话生效。", "impactGlobal": "全局术语库变更将对所有会话生效。", "scopeSession": "会话", "scopeProject": "项目", "scopeGlobal": "全局", "errors.invalid-name": "请填写术语名称。", "errors.invalid-note": "备注必须是文字。", "errors.invalid-color": "请选择有效的颜色。", "errors.duplicate-name": "该名称已存在，请编辑原词条。", "errors.missing-term": "词条已被删除，请刷新后重试。", "errors.conflict": "术语库已在其他窗口更新，请刷新后重试。", "errors.invalid-restore": "无法恢复该词条。", "errors.duplicate-id": "词条已恢复。", "errors.invalid-selection": "请选择有效的术语后重试。", "errors.invalid-order": "词条列表已变化，请刷新后重新排序。", "errors.invalid-expanded": "展开状态无效。", "errors.unknown-action": "不支持的术语操作。", "errors.invalid-session": "缺少会话标识。", "errors.session-mismatch": "不能操作其他会话的术语库。", "errors.invalid-request": "术语请求格式无效。", "errors.operation-failed": "术语操作失败，请重试。", "errors.no-project": "当前会话没有工作区，无法使用项目级术语。", "errors.unknown-scope": "术语作用域无效。", "errors.invalid-permission": "权限设置无效。", "errors.invalid-workspace-list": "工作区列表无效，已跳过清理。", "errors.invalid-session-list": "会话列表无效，已跳过清理。", "errors.missing-approval": "该审批请求已失效。", "errors.approval-cancelled": "审批已取消。", "errors.invalid-move": "不能迁移到原层级。", "errors.unsupported-action": "该层不支持这个操作。" } }, "errorCodes": ["approval-cancelled", "conflict", "duplicate-id", "duplicate-name", "invalid-color", "invalid-expanded", "invalid-move", "invalid-name", "invalid-note", "invalid-order", "invalid-permission", "invalid-request", "invalid-restore", "invalid-selection", "invalid-session", "invalid-session-list", "invalid-workspace-list", "missing-approval", "missing-term", "no-project", "operation-failed", "session-mismatch", "unknown-action", "unknown-scope", "unsupported-action"] };
 
   // src/client/styles.css
-  var styles_default = ".st-root,\n.st-dialog,\n.st-tip,\n.st-pin {\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-root *,\n.st-dialog * {\n  box-sizing: border-box;\n}\n\n.st-root {\n  box-sizing: border-box;\n  flex: none;\n  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));\n  max-width: var(--dsh-composer-card-max-width, 748px);\n  margin: 0 auto;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 4px 8px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  overflow: visible;\n}\n\n.st-root[data-expanded='true'] {\n  max-height: min(20vh, 160px);\n}\n\n.st-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex-shrink: 0;\n}\n\n.st-title {\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.st-count {\n  font-variant-numeric: tabular-nums;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-spacer {\n  flex: 1;\n}\n\n.st-collapsed {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  gap: 5px;\n  overflow-x: auto;\n  overflow-y: hidden;\n  white-space: nowrap;\n  max-height: 28px;\n  scrollbar-width: none;\n}\n\n.st-collapsed::-webkit-scrollbar {\n  display: none;\n}\n\n.st-grid {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-content: flex-start;\n  min-height: 0;\n}\n\n.st-chipwrap {\n  display: inline-flex;\n  flex-shrink: 0;\n  max-width: 100%;\n}\n\n.st-btn,\n.st-chip {\n  font: inherit;\n  color: inherit;\n  border: 1px solid transparent;\n  background: transparent;\n  cursor: pointer;\n  border-radius: 6px;\n  min-height: 28px;\n  padding: 3px 8px;\n  white-space: nowrap;\n}\n\n.st-btn:hover,\n.st-chip:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-chip {\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  background: var(--dsw-alias-bg-layer-2);\n  border-color: var(--dsw-alias-border-l2);\n}\n\n.st-btn:disabled,\n.st-chip:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n:is(\n  .st-root,\n  .st-dialog,\n  .st-sidebar-page,\n  .st-tip,\n  .st-pin,\n  .st-color-popover,\n  .st-selection-actions\n),\n:is(\n    .st-root,\n    .st-dialog,\n    .st-sidebar-page,\n    .st-tip,\n    .st-pin,\n    .st-color-popover,\n    .st-selection-actions\n  )\n  :is(button, input, textarea, select, [tabindex]):focus {\n  outline: none;\n}\n\n.st-btn:focus-visible,\n.st-chip:focus-visible,\n.st-tip:focus-visible,\n.st-tab:focus-visible,\n.st-sidebar-item:focus-visible,\n.st-perm-option:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary, #4d6bfe);\n  outline-offset: 1px;\n}\n\n.st-field:focus,\n.st-field:focus-visible {\n  outline: none;\n  border-color: var(--dsw-alias-state-business-primary, #4d6bfe);\n}\n\n.st-primary {\n  background: var(--dsw-alias-state-business-primary);\n  color: var(--dsw-alias-label-primary-foreground);\n}\n\n.st-primary:hover {\n  filter: brightness(0.95);\n  background: var(--dsw-alias-state-business-primary);\n}\n\n.st-danger {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-field {\n  font: inherit;\n  line-height: 1.5;\n  min-width: 0;\n  width: 100%;\n  padding: 7px 9px;\n  color: inherit;\n  background: var(--dsw-alias-bg-base);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 7px;\n}\n\n.st-search {\n  padding: 3px 8px;\n  flex-shrink: 0;\n}\n\n.st-muted {\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-status {\n  margin: 0;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  flex: 1;\n}\n\n.st-error {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-sr {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n.st-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  width: min(600px, calc(100vw - 40px));\n  height: fit-content;\n  max-height: calc(100dvh - 40px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  z-index: 100;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  opacity: 1;\n  backdrop-filter: none;\n}\n\n.st-dialog::backdrop {\n  background: transparent;\n  backdrop-filter: none;\n}\n\n.st-dialog-head {\n  position: sticky;\n  top: 0;\n  background: var(--dsw-alias-bg-layer-1);\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 14px 18px;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  z-index: 1;\n}\n\n.st-dialog h2 {\n  margin: 0;\n  font-size: 16px;\n  font-weight: 600;\n  flex: 1;\n}\n\n.st-body {\n  padding: 16px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.st-label {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  font-weight: 500;\n}\n\n.st-label textarea {\n  resize: vertical;\n  min-height: 130px;\n  white-space: pre-wrap;\n}\n\n.st-actions {\n  display: flex;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tools {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n\n.st-tools .st-field {\n  flex: 1;\n  min-width: 150px;\n}\n\n.st-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  max-height: 45vh;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  padding: 10px 0;\n}\n\n.st-row-main {\n  flex: 1;\n  min-width: 0;\n}\n\n.st-row-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-row-note {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  max-height: 4.5em;\n  overflow: hidden;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row-actions {\n  display: flex;\n  gap: 2px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n\n.st-tip {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(360px, calc(100vw - 24px));\n  max-height: min(240px, 40vh);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 10px 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n}\n\n.st-tip:not(:popover-open) {\n  display: none;\n}\n\n.st-notice {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.st-pin {\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  padding: 4px;\n}\n\n.st-pin .st-btn {\n  min-height: 32px;\n}\n\n@media (pointer: coarse) {\n  .st-btn,\n  .st-chip {\n    min-height: 44px;\n  }\n\n  .st-collapsed {\n    max-height: 44px;\n  }\n\n  .st-field {\n    font-size: 16px;\n  }\n\n  .st-root[data-expanded='true'] {\n    gap: 2px;\n    padding-block: 2px;\n  }\n\n  .st-root[data-expanded='true'] .st-head .st-btn {\n    min-height: 28px;\n  }\n\n  .st-root[data-expanded='true'] .st-search {\n    padding-block: 2px;\n  }\n}\n\n@media (max-width: 480px) {\n  .st-row {\n    align-items: flex-start;\n    flex-wrap: wrap;\n  }\n\n  .st-row-actions {\n    width: 100%;\n    justify-content: flex-start;\n  }\n\n  .st-dialog-head,\n  .st-body {\n    padding: 12px;\n  }\n\n  .st-head {\n    gap: 2px;\n  }\n\n  .st-head .st-btn {\n    padding-inline: 5px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .st-root *,\n  .st-dialog * {\n    scroll-behavior: auto;\n  }\n}\n\n.st-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  min-width: 28px;\n  padding: 0;\n  flex-shrink: 0;\n}\n\n.st-icon-btn svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-selection-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  white-space: nowrap;\n  padding: 3px;\n  background: var(--dsw-alias-button-floating-fill);\n  border-radius: 999px;\n  box-shadow: var(--dsw-elevation-panel);\n  color: var(--dsw-alias-label-primary);\n  font: var(--dsw-font-xs-13);\n}\n\n.st-selection-actions .st-btn {\n  border-radius: 999px;\n  padding: 5px 10px;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible),\n.st-chip:hover,\n.st-chip:focus:not(:focus-visible) {\n  outline: none;\n  box-shadow: none;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible) {\n  border-color: transparent;\n}\n\n.st-dialog-wide {\n  width: min(860px, calc(100vw - 40px));\n  height: min(640px, calc(100dvh - 40px));\n  box-sizing: border-box;\n  overflow: hidden;\n}\n\n.st-dialog-wide:popover-open {\n  display: flex;\n  flex-direction: column;\n}\n\n.st-dialog-wide > .st-dialog-head {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide > .st-body {\n  flex: 1;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n}\n\n.st-dialog-wide .st-tools {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide .st-list {\n  flex: 1;\n  min-height: 0;\n  max-height: none;\n  overflow: auto;\n  margin: 0;\n}\n\n.st-dialog-wide .st-list:empty {\n  display: none;\n}\n\n.st-manager-empty {\n  flex: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  margin: 0;\n  text-align: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.55;\n}\n\n.st-drag-handle {\n  cursor: grab;\n  flex: 0 0 28px;\n  padding: 4px;\n  color: var(--dsw-alias-label-secondary);\n  align-self: center;\n}\n\n.st-drag-handle:active {\n  cursor: grabbing;\n}\n\n.st-drag-handle svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-dialog-wide::backdrop {\n  background: rgb(0 0 0 / 32%);\n}\n\n.st-icon-btn[aria-pressed='true'] {\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-state-business-primary);\n}\n\n.st-selection-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-shrink: 0;\n  margin-top: auto;\n  padding-top: 8px;\n  border-top: 1px solid var(--dsw-alias-border-l2);\n}\n\n.st-selection-count {\n  margin-right: auto;\n  color: var(--dsw-alias-label-secondary);\n  font-variant-numeric: tabular-nums;\n}\n\n.st-select-control {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  align-self: center;\n  cursor: pointer;\n}\n\n.st-select-checkbox {\n  appearance: none;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  border: 1.5px solid var(--dsw-alias-label-secondary);\n  border-radius: 50%;\n  background: transparent;\n  cursor: pointer;\n}\n\n.st-select-checkbox:checked {\n  background: var(--dsw-alias-state-business-primary);\n  border-color: var(--dsw-alias-state-business-primary);\n}\n\n.st-select-checkbox:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-select-checkbox:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-select-control svg {\n  position: absolute;\n  pointer-events: none;\n  color: var(--dsw-alias-label-primary-foreground);\n  visibility: hidden;\n}\n\n.st-select-checkbox:checked + svg {\n  visibility: visible;\n}\n\n.st-color-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 10px;\n  margin-top: 14px;\n}\n\n.st-color-label {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-color-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 30px;\n  padding: 4px 6px;\n  color: inherit;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 5px;\n  background: var(--dsw-alias-bg-layer-2, Canvas);\n  cursor: pointer;\n}\n\n.st-color-button:hover:not(:disabled),\n.st-color-button[aria-expanded='true'] {\n  border-color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-button:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-color-swatch {\n  display: block;\n  width: 30px;\n  height: 18px;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n}\n\n.st-color-chevron {\n  font-size: 11px;\n}\n\n.st-color-button:focus-visible,\n.st-color-range:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-color-default[aria-pressed='true'] {\n  border-color: var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-preview {\n  flex: 1 1 100px;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n\n.st-color-popover {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(280px, calc(100vw - 24px));\n  max-height: calc(100dvh - 24px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 10px 12px;\n  color: var(--dsw-alias-label-primary, CanvasText);\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 7px;\n  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);\n  font: inherit;\n}\n\n.st-color-popover:not(:popover-open) {\n  display: none;\n}\n\n.st-color-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.st-color-picker-head strong {\n  font-weight: 600;\n}\n\n.st-color-close {\n  min-height: 24px;\n  min-width: 24px;\n  padding: 0 4px;\n  font-size: 20px;\n  line-height: 1;\n}\n\n.st-color-sv {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 1;\n  flex-shrink: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  background-image:\n    linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);\n  touch-action: none;\n  user-select: none;\n  cursor: crosshair;\n}\n\n.st-color-sv-cursor {\n  position: absolute;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 50%;\n  box-shadow: 0 0 0 1px rgb(0 0 0 / 35%);\n  transform: translate(-50%, -50%);\n  pointer-events: none;\n}\n\n.st-color-hue-label,\n.st-color-hex-label {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-range {\n  appearance: none;\n  min-width: 0;\n  width: 100%;\n  height: 12px;\n  margin: 4px 0;\n  border: 1px solid rgb(128 128 128 / 65%);\n  border-radius: 2px;\n  cursor: pointer;\n  flex: 1;\n}\n\n.st-color-hue {\n  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);\n}\n\n.st-color-range::-webkit-slider-thumb {\n  appearance: none;\n  width: 9px;\n  height: 18px;\n  background: #fff;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-range::-moz-range-thumb {\n  width: 7px;\n  height: 16px;\n  background: #fff;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-preset-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.st-color-preset {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 100%;\n  aspect-ratio: 1;\n  padding: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 3px;\n  cursor: pointer;\n}\n\n.st-color-preset[aria-pressed='true'] {\n  box-shadow: 0 0 0 2px var(--dsw-alias-border-l1);\n}\n\n.st-color-preset:focus-visible,\n.st-color-custom:focus-visible,\n.st-color-sv:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-color-custom {\n  align-self: flex-start;\n  padding: 2px 0;\n  border: 0;\n  border-radius: 2px;\n  color: var(--dsw-alias-label-secondary);\n  background: transparent;\n  font: inherit;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.st-color-custom:hover {\n  text-decoration: underline;\n}\n\n.st-color-channels {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-color-channel {\n  display: grid;\n  grid-template-columns: 12px minmax(0, 1fr) 60px;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-number {\n  width: 60px;\n  padding: 2px 4px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex {\n  flex: 1;\n  padding: 3px 6px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex[aria-invalid='true'] {\n  border-color: var(--dsw-alias-state-error-primary);\n}\n\n.st-color-hex-error {\n  margin: 0;\n  font-size: 12px;\n  color: var(--dsw-alias-state-error-primary);\n}\n\n/* Three-level scopes: grouped dock rows, permission badge, approval cards. */\n.st-groups {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n}\n\n.st-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  margin-bottom: 4px;\n}\n\n.st-group-label {\n  font-size: 11px;\n  line-height: 1.4;\n  text-align: left;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.62;\n  padding-inline-start: 2px;\n}\n\n.st-perm {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.st-perm-btn {\n  gap: 5px;\n  padding-inline: 6px;\n  white-space: nowrap;\n}\n\n.st-perm-inner {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.st-perm-icon {\n  display: block;\n  flex: none;\n  color: currentColor;\n}\n\n.st-perm-option-label {\n  flex: 1;\n}\n\n.st-perm-check {\n  display: block;\n  flex: none;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-text {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-menu {\n  position: absolute;\n  bottom: calc(100% + 4px);\n  right: 0;\n  z-index: 30;\n  min-width: 180px;\n  padding: 4px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);\n}\n\n.st-perm-option {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-perm-option:hover,\n.st-perm-option:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-perm-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 8px;\n}\n\n.st-perm-caption {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-choice {\n  display: inline-flex;\n  align-items: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-btn.st-perm-active {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n  border-color: transparent;\n  color: var(--dsw-alias-label-primary);\n  font-weight: 600;\n}\n\n.st-btn.st-perm-active:hover {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n}\n\n.st-tabs {\n  display: flex;\n  gap: 4px;\n  margin-bottom: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tab {\n  padding: 4px 10px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  cursor: pointer;\n}\n\n.st-tab:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-tab-active {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 600;\n}\n\n.st-tab:disabled {\n  opacity: 0.5;\n  cursor: not-allowed;\n}\n\n.st-row-scope {\n  margin-inline-start: 6px;\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-shadowed {\n  margin-inline-start: 6px;\n  padding: 0 6px;\n  border-radius: 8px;\n  font-size: 11px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row[data-shadowed='true'] .st-row-main {\n  opacity: 0.72;\n}\n\n.st-approvals {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-approval {\n  padding: 8px;\n  border: 1px solid var(--dsw-alias-state-warning-primary, #c08a1e);\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n\n.st-approval-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-approval-title {\n  font-weight: 600;\n}\n\n.st-approval-action,\n.st-approval-scope {\n  font-size: 12px;\n  padding: 0 6px;\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-approval-impact {\n  margin: 6px 0;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-items {\n  list-style: none;\n  margin: 6px 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.st-approval-item {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n.st-approval-diff {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n  margin: 6px 0;\n}\n\n.st-approval-side {\n  padding: 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  min-width: 0;\n}\n\n.st-approval-caption {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-approval-reason {\n  margin: 6px 0;\n}\n\n/* Left-nav management page. */\n.st-sidebar-page {\n  display: grid;\n  grid-template-columns: 220px minmax(0, 1fr);\n  gap: 16px;\n  height: 100%;\n  min-height: 0;\n  padding: 16px;\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-sidebar-page * {\n  box-sizing: border-box;\n}\n\n.st-sidebar-nav {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  min-height: 0;\n}\n\n.st-sidebar-title {\n  margin: 0 0 8px;\n  font-size: 16px;\n}\n\n.st-sidebar-subtitle {\n  margin: 12px 0 4px;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-sidebar-item:hover,\n.st-sidebar-item:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-sidebar-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-sidebar-item-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.st-sidebar-item-count {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-main {\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  min-width: 0;\n  overflow-y: auto;\n}\n\n.st-sidebar-head {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.st-sidebar-head-title h2 {\n  margin: 0;\n  font-size: 16px;\n}\n\n.st-sidebar-hint {\n  margin-top: auto;\n}\n\n.st-select {\n  appearance: auto;\n}\n\n@media (max-width: 720px) {\n  .st-sidebar-page {\n    grid-template-columns: 1fr;\n    height: auto;\n  }\n\n  .st-approval-diff {\n    grid-template-columns: 1fr;\n  }\n}\n\n@media (pointer: coarse) {\n  .st-color-palette {\n    width: min(320px, calc(100vw - 24px));\n  }\n\n  .st-color-button,\n  .st-color-close,\n  .st-color-custom {\n    min-height: 44px;\n    min-width: 44px;\n  }\n\n  .st-color-range {\n    height: 20px;\n    margin-block: 12px;\n  }\n\n  .st-color-number,\n  .st-color-hex {\n    min-height: 36px;\n    font-size: 16px;\n  }\n}\n";
+  var styles_default = ".st-root,\n.st-dialog,\n.st-tip,\n.st-pin {\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  line-height: 1.5;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-root *,\n.st-dialog * {\n  box-sizing: border-box;\n}\n\n.st-root {\n  box-sizing: border-box;\n  flex: none;\n  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px));\n  max-width: var(--dsh-composer-card-max-width, 748px);\n  margin: 0 auto;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 4px 8px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  overflow: visible;\n}\n\n.st-root[data-expanded='true'] {\n  max-height: min(20vh, 160px);\n}\n\n/* A pending approval card is taller than the term bar; give it room and keep\n   the card itself scrollable instead of letting it push the composer away. */\n.st-root[data-approvals='true'] {\n  max-height: min(60vh, 480px);\n}\n\n.st-head {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex-shrink: 0;\n}\n\n.st-title {\n  font-weight: 600;\n  white-space: nowrap;\n}\n\n.st-count {\n  font-variant-numeric: tabular-nums;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-spacer {\n  flex: 1;\n}\n\n.st-collapsed {\n  flex: 1;\n  min-width: 0;\n  display: flex;\n  gap: 5px;\n  overflow-x: auto;\n  overflow-y: hidden;\n  white-space: nowrap;\n  max-height: 28px;\n  scrollbar-width: none;\n}\n\n.st-collapsed::-webkit-scrollbar {\n  display: none;\n}\n\n.st-grid {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 5px;\n  align-content: flex-start;\n  min-height: 0;\n}\n\n.st-chipwrap {\n  display: inline-flex;\n  flex-shrink: 0;\n  max-width: 100%;\n}\n\n.st-btn,\n.st-chip {\n  font: inherit;\n  color: inherit;\n  border: 1px solid transparent;\n  background: transparent;\n  cursor: pointer;\n  border-radius: 6px;\n  min-height: 28px;\n  padding: 3px 8px;\n  white-space: nowrap;\n}\n\n.st-btn:hover,\n.st-chip:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-chip {\n  max-width: 100%;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  background: var(--dsw-alias-bg-layer-2);\n  border-color: var(--dsw-alias-border-l2);\n}\n\n.st-btn:disabled,\n.st-chip:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n:is(\n  .st-root,\n  .st-dialog,\n  .st-sidebar-page,\n  .st-tip,\n  .st-pin,\n  .st-color-popover,\n  .st-selection-actions\n),\n:is(\n    .st-root,\n    .st-dialog,\n    .st-sidebar-page,\n    .st-tip,\n    .st-pin,\n    .st-color-popover,\n    .st-selection-actions\n  )\n  :is(button, input, textarea, select, [tabindex]):focus {\n  outline: none;\n}\n\n.st-btn:focus-visible,\n.st-chip:focus-visible,\n.st-tip:focus-visible,\n.st-tab:focus-visible,\n.st-sidebar-item:focus-visible,\n.st-perm-option:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary, #4d6bfe);\n  outline-offset: 1px;\n}\n\n.st-field:focus,\n.st-field:focus-visible {\n  outline: none;\n  border-color: var(--dsw-alias-state-business-primary, #4d6bfe);\n}\n\n.st-primary {\n  background: var(--dsw-alias-state-business-primary);\n  color: var(--dsw-alias-label-primary-foreground);\n}\n\n.st-primary:hover {\n  filter: brightness(0.95);\n  background: var(--dsw-alias-state-business-primary);\n}\n\n.st-danger {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-field {\n  font: inherit;\n  line-height: 1.5;\n  min-width: 0;\n  width: 100%;\n  padding: 7px 9px;\n  color: inherit;\n  background: var(--dsw-alias-bg-base);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 7px;\n}\n\n.st-search {\n  padding: 3px 8px;\n  flex-shrink: 0;\n}\n\n.st-muted {\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-status {\n  margin: 0;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  flex: 1;\n}\n\n.st-error {\n  color: var(--dsw-alias-state-error-primary);\n}\n\n.st-sr {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n\n.st-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  width: min(600px, calc(100vw - 40px));\n  height: fit-content;\n  max-height: calc(100dvh - 40px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  z-index: 100;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 14px;\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  opacity: 1;\n  backdrop-filter: none;\n}\n\n.st-dialog::backdrop {\n  background: transparent;\n  backdrop-filter: none;\n}\n\n.st-dialog-head {\n  position: sticky;\n  top: 0;\n  background: var(--dsw-alias-bg-layer-1);\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 14px 18px;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  z-index: 1;\n}\n\n.st-dialog h2 {\n  margin: 0;\n  font-size: 16px;\n  font-weight: 600;\n  flex: 1;\n}\n\n.st-body {\n  padding: 16px 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 12px;\n}\n\n.st-label {\n  display: flex;\n  flex-direction: column;\n  gap: 5px;\n  font-weight: 500;\n}\n\n.st-label textarea {\n  resize: vertical;\n  min-height: 130px;\n  white-space: pre-wrap;\n}\n\n.st-actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tools {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n\n.st-tools .st-field {\n  flex: 1;\n  min-width: 150px;\n}\n\n.st-list {\n  list-style: none;\n  margin: 0;\n  padding: 0;\n  max-height: 45vh;\n  overflow: auto;\n  overscroll-behavior: contain;\n}\n\n.st-group-heading {\n  list-style: none;\n  margin: 12px 0 2px;\n  padding: 0;\n}\n\n.st-group-heading:first-child {\n  margin-top: 0;\n}\n\n.st-row {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  border-bottom: 1px solid var(--dsw-alias-border-l2);\n  padding: 10px 0;\n}\n\n.st-row-main {\n  flex: 1;\n  min-width: 0;\n}\n\n.st-row-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-row-note {\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  max-height: 4.5em;\n  overflow: hidden;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row-actions {\n  display: flex;\n  gap: 2px;\n  flex-wrap: wrap;\n  justify-content: flex-end;\n}\n\n.st-tip {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(360px, calc(100vw - 24px));\n  max-height: min(240px, 40vh);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 10px 12px;\n  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n}\n\n.st-tip:not(:popover-open) {\n  display: none;\n}\n\n.st-notice {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.st-pin {\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 1px solid var(--dsw-alias-border-l2);\n  padding: 4px;\n}\n\n.st-pin .st-btn {\n  min-height: 32px;\n}\n\n@media (pointer: coarse) {\n  .st-btn,\n  .st-chip {\n    min-height: 44px;\n  }\n\n  .st-collapsed {\n    max-height: 44px;\n  }\n\n  .st-field {\n    font-size: 16px;\n  }\n\n  .st-root[data-expanded='true'] {\n    gap: 2px;\n    padding-block: 2px;\n  }\n\n  .st-root[data-expanded='true'] .st-head .st-btn {\n    min-height: 28px;\n  }\n\n  .st-root[data-expanded='true'] .st-search {\n    padding-block: 2px;\n  }\n}\n\n@media (max-width: 480px) {\n  .st-row {\n    align-items: flex-start;\n    flex-wrap: wrap;\n  }\n\n  .st-row-actions {\n    width: 100%;\n    justify-content: flex-start;\n  }\n\n  .st-dialog-head,\n  .st-body {\n    padding: 12px;\n  }\n\n  .st-head {\n    gap: 2px;\n  }\n\n  .st-head .st-btn {\n    padding-inline: 5px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .st-root *,\n  .st-dialog * {\n    scroll-behavior: auto;\n  }\n}\n\n.st-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  min-width: 28px;\n  padding: 0;\n  flex-shrink: 0;\n}\n\n.st-icon-btn svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-selection-actions {\n  display: flex;\n  align-items: center;\n  gap: 2px;\n  white-space: nowrap;\n  padding: 3px;\n  background: var(--dsw-alias-button-floating-fill);\n  border-radius: 999px;\n  box-shadow: var(--dsw-elevation-panel);\n  color: var(--dsw-alias-label-primary);\n  font: var(--dsw-font-xs-13);\n}\n\n.st-selection-actions .st-btn {\n  border-radius: 999px;\n  padding: 5px 10px;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible),\n.st-chip:hover,\n.st-chip:focus:not(:focus-visible) {\n  outline: none;\n  box-shadow: none;\n}\n\n.st-btn:hover,\n.st-btn:focus:not(:focus-visible) {\n  border-color: transparent;\n}\n\n.st-dialog-wide {\n  width: min(860px, calc(100vw - 40px));\n  height: min(640px, calc(100dvh - 40px));\n  box-sizing: border-box;\n  overflow: hidden;\n}\n\n.st-dialog-wide:popover-open {\n  display: flex;\n  flex-direction: column;\n}\n\n.st-dialog-wide > .st-dialog-head {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide > .st-body {\n  flex: 1;\n  min-height: 0;\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n}\n\n.st-dialog-wide .st-tools {\n  flex-shrink: 0;\n}\n\n.st-dialog-wide .st-list {\n  flex: 1;\n  min-height: 0;\n  max-height: none;\n  overflow: auto;\n  margin: 0;\n}\n\n.st-dialog-wide .st-list:empty {\n  display: none;\n}\n\n.st-manager-empty {\n  flex: 1;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  margin: 0;\n  text-align: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.55;\n}\n\n.st-drag-handle {\n  cursor: grab;\n  flex: 0 0 28px;\n  padding: 4px;\n  color: var(--dsw-alias-label-secondary);\n  align-self: center;\n}\n\n.st-drag-handle:active {\n  cursor: grabbing;\n}\n\n.st-drag-handle svg {\n  display: block;\n  pointer-events: none;\n}\n\n.st-dialog-wide::backdrop {\n  background: rgb(0 0 0 / 32%);\n}\n\n.st-icon-btn[aria-pressed='true'] {\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-state-business-primary);\n}\n\n.st-selection-footer {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 8px;\n  flex-shrink: 0;\n  margin-top: auto;\n  padding-top: 8px;\n  border-top: 1px solid var(--dsw-alias-border-l2);\n}\n\n.st-selection-count {\n  margin-right: auto;\n  color: var(--dsw-alias-label-secondary);\n  font-variant-numeric: tabular-nums;\n}\n\n.st-select-control {\n  position: relative;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 28px;\n  height: 28px;\n  flex: 0 0 28px;\n  align-self: center;\n  cursor: pointer;\n}\n\n.st-select-checkbox {\n  appearance: none;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  border: 1.5px solid var(--dsw-alias-label-secondary);\n  border-radius: 50%;\n  background: transparent;\n  cursor: pointer;\n}\n\n.st-select-checkbox:checked {\n  background: var(--dsw-alias-state-business-primary);\n  border-color: var(--dsw-alias-state-business-primary);\n}\n\n.st-select-checkbox:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-select-checkbox:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-select-control svg {\n  position: absolute;\n  pointer-events: none;\n  color: var(--dsw-alias-label-primary-foreground);\n  visibility: hidden;\n}\n\n.st-select-checkbox:checked + svg {\n  visibility: visible;\n}\n\n.st-color-row {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 10px;\n  margin-top: 14px;\n}\n\n.st-color-label {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-color-button {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: 30px;\n  padding: 4px 6px;\n  color: inherit;\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 5px;\n  background: var(--dsw-alias-bg-layer-2, Canvas);\n  cursor: pointer;\n}\n\n.st-color-button:hover:not(:disabled),\n.st-color-button[aria-expanded='true'] {\n  border-color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-button:disabled {\n  opacity: 0.5;\n  cursor: default;\n}\n\n.st-color-swatch {\n  display: block;\n  width: 30px;\n  height: 18px;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n}\n\n.st-color-chevron {\n  font-size: 11px;\n}\n\n.st-color-button:focus-visible,\n.st-color-range:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 3px;\n}\n\n.st-color-default[aria-pressed='true'] {\n  border-color: var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-color-preview {\n  flex: 1 1 100px;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n\n.st-color-popover {\n  box-sizing: border-box;\n  position: fixed;\n  inset: auto;\n  margin: 0;\n  width: min(280px, calc(100vw - 24px));\n  max-height: calc(100dvh - 24px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  padding: 10px 12px;\n  color: var(--dsw-alias-label-primary, CanvasText);\n  background: Canvas;\n  background-color: rgb(from var(--dsw-alias-bg-layer-1) r g b / 1);\n  border: 1px solid var(--dsw-alias-border-l1);\n  border-radius: 7px;\n  box-shadow: 0 4px 18px rgb(0 0 0 / 22%);\n  font: inherit;\n}\n\n.st-color-popover:not(:popover-open) {\n  display: none;\n}\n\n.st-color-picker-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.st-color-picker-head strong {\n  font-weight: 600;\n}\n\n.st-color-close {\n  min-height: 24px;\n  min-width: 24px;\n  padding: 0 4px;\n  font-size: 20px;\n  line-height: 1;\n}\n\n.st-color-sv {\n  position: relative;\n  width: 100%;\n  aspect-ratio: 1;\n  flex-shrink: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  background-image:\n    linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent);\n  touch-action: none;\n  user-select: none;\n  cursor: crosshair;\n}\n\n.st-color-sv-cursor {\n  position: absolute;\n  width: 10px;\n  height: 10px;\n  border: 2px solid #fff;\n  border-radius: 50%;\n  box-shadow: 0 0 0 1px rgb(0 0 0 / 35%);\n  transform: translate(-50%, -50%);\n  pointer-events: none;\n}\n\n.st-color-hue-label,\n.st-color-hex-label {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-range {\n  appearance: none;\n  min-width: 0;\n  width: 100%;\n  height: 12px;\n  margin: 4px 0;\n  border: 1px solid rgb(128 128 128 / 65%);\n  border-radius: 2px;\n  cursor: pointer;\n  flex: 1;\n}\n\n.st-color-hue {\n  background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);\n}\n\n.st-color-range::-webkit-slider-thumb {\n  appearance: none;\n  width: 9px;\n  height: 18px;\n  background: #fff;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-range::-moz-range-thumb {\n  width: 7px;\n  height: 16px;\n  background: #fff;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 2px;\n  box-shadow: 0 0 0 1px #fff;\n}\n\n.st-color-preset-grid {\n  display: grid;\n  grid-template-columns: repeat(6, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.st-color-preset {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 100%;\n  aspect-ratio: 1;\n  padding: 0;\n  border: 1px solid rgb(128 128 128 / 55%);\n  border-radius: 3px;\n  cursor: pointer;\n}\n\n.st-color-preset[aria-pressed='true'] {\n  box-shadow: 0 0 0 2px var(--dsw-alias-border-l1);\n}\n\n.st-color-preset:focus-visible,\n.st-color-custom:focus-visible,\n.st-color-sv:focus-visible {\n  outline: 2px solid var(--dsw-alias-state-business-primary);\n  outline-offset: 2px;\n}\n\n.st-color-custom {\n  align-self: flex-start;\n  padding: 2px 0;\n  border: 0;\n  border-radius: 2px;\n  color: var(--dsw-alias-label-secondary);\n  background: transparent;\n  font: inherit;\n  font-size: 12px;\n  cursor: pointer;\n}\n\n.st-color-custom:hover {\n  text-decoration: underline;\n}\n\n.st-color-channels {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.st-color-channel {\n  display: grid;\n  grid-template-columns: 12px minmax(0, 1fr) 60px;\n  align-items: center;\n  gap: 10px;\n  font-size: 12px;\n}\n\n.st-color-number {\n  width: 60px;\n  padding: 2px 4px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex {\n  flex: 1;\n  padding: 3px 6px;\n  border-radius: 3px;\n  font-variant-numeric: tabular-nums;\n}\n\n.st-color-hex[aria-invalid='true'] {\n  border-color: var(--dsw-alias-state-error-primary);\n}\n\n.st-color-hex-error {\n  margin: 0;\n  font-size: 12px;\n  color: var(--dsw-alias-state-error-primary);\n}\n\n/* Three-level scopes: grouped dock rows, permission badge, approval cards. */\n.st-groups {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow-y: auto;\n  overscroll-behavior: contain;\n}\n\n.st-group {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  margin-bottom: 4px;\n}\n\n.st-group-label {\n  font-size: 11px;\n  line-height: 1.4;\n  text-align: left;\n  color: var(--dsw-alias-label-secondary);\n  opacity: 0.62;\n  padding-inline-start: 2px;\n}\n\n.st-perm {\n  position: relative;\n  display: flex;\n  align-items: center;\n}\n\n.st-perm-btn {\n  gap: 5px;\n  padding-inline: 6px;\n  white-space: nowrap;\n}\n\n.st-perm-inner {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n\n.st-perm-icon {\n  display: block;\n  flex: none;\n  color: currentColor;\n}\n\n.st-perm-option-label {\n  flex: 1;\n}\n\n.st-perm-check {\n  display: block;\n  flex: none;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-text {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-menu {\n  position: absolute;\n  bottom: calc(100% + 4px);\n  right: 0;\n  z-index: 30;\n  min-width: 180px;\n  padding: 4px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);\n}\n\n.st-perm-option {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-perm-option:hover,\n.st-perm-option:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-perm-row {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n  margin-bottom: 8px;\n}\n\n.st-perm-caption {\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-perm-choice {\n  display: inline-flex;\n  align-items: center;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-btn.st-perm-active {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n  border-color: transparent;\n  color: var(--dsw-alias-label-primary);\n  font-weight: 600;\n}\n\n.st-btn.st-perm-active:hover {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n}\n\n.st-tabs {\n  display: flex;\n  gap: 4px;\n  margin-bottom: 8px;\n  flex-wrap: wrap;\n}\n\n.st-tab {\n  padding: 4px 10px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  cursor: pointer;\n}\n\n.st-tab:hover {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n\n.st-tab-active {\n  background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-bg-layer-2));\n  color: var(--dsw-alias-label-primary);\n  font-weight: 600;\n}\n\n.st-tab:disabled {\n  opacity: 0.5;\n  cursor: not-allowed;\n}\n\n.st-shadowed {\n  margin-inline-start: 6px;\n  padding: 0 6px;\n  border-radius: 8px;\n  font-size: 11px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-row[data-shadowed='true'] .st-row-main {\n  opacity: 0.72;\n}\n\n.st-approvals {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  max-height: min(40vh, 360px);\n  overflow-y: auto;\n  overscroll-behavior: contain;\n}\n\n.st-approval {\n  padding: 8px;\n  border: 1px solid var(--dsw-alias-state-warning-primary, #c08a1e);\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-1);\n}\n\n.st-approval-head {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.st-approval-title {\n  font-weight: 600;\n}\n\n.st-approval-action,\n.st-approval-scope {\n  font-size: 12px;\n  padding: 0 6px;\n  border-radius: 8px;\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-approval-impact {\n  margin: 6px 0;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-items {\n  list-style: none;\n  margin: 6px 0;\n  padding: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n}\n\n.st-approval-item {\n  display: flex;\n  align-items: flex-start;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n/* An approval shows the whole note it is about; the card list scrolls instead. */\n.st-approval-item .st-row-note {\n  flex: 1 1 100%;\n  max-height: none;\n  overflow: visible;\n}\n\n.st-approval-diff {\n  display: grid;\n  grid-template-columns: 1fr 1fr;\n  gap: 8px;\n  margin: 6px 0;\n}\n\n.st-approval-side {\n  padding: 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  min-width: 0;\n}\n\n.st-approval-caption {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-approval-name {\n  font-weight: 600;\n  overflow-wrap: anywhere;\n}\n\n.st-approval-reason {\n  margin: 6px 0;\n}\n\n/* Left-nav management page. */\n.st-sidebar-page {\n  display: grid;\n  grid-template-columns: 220px minmax(0, 1fr);\n  gap: 16px;\n  height: 100%;\n  min-height: 0;\n  padding: 16px;\n  font-family: var(--dsw-font-family, inherit);\n  font-size: 13px;\n  color: var(--dsw-alias-label-primary);\n}\n\n.st-sidebar-page * {\n  box-sizing: border-box;\n}\n\n.st-sidebar-nav {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  min-height: 0;\n}\n\n.st-sidebar-title {\n  margin: 0 0 8px;\n  font-size: 16px;\n}\n\n.st-sidebar-subtitle {\n  margin: 12px 0 4px;\n  font-size: 12px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 6px 8px;\n  border: 0;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  text-align: start;\n  cursor: pointer;\n}\n\n.st-sidebar-item:hover,\n.st-sidebar-item:focus-visible {\n  background: var(--dsw-alias-bg-layer-2);\n}\n\n.st-sidebar-active {\n  background: var(--dsw-alias-bg-layer-2);\n  font-weight: 600;\n}\n\n.st-sidebar-item-title {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.st-sidebar-item-count {\n  font-size: 11px;\n  color: var(--dsw-alias-label-secondary);\n}\n\n.st-sidebar-main {\n  display: flex;\n  flex-direction: column;\n  min-height: 0;\n  min-width: 0;\n  overflow-y: auto;\n}\n\n.st-sidebar-head {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n}\n\n.st-sidebar-head-title h2 {\n  margin: 0;\n  font-size: 16px;\n}\n\n.st-sidebar-hint {\n  margin-top: auto;\n}\n\n.st-select {\n  appearance: auto;\n}\n\n@media (max-width: 720px) {\n  .st-sidebar-page {\n    grid-template-columns: 1fr;\n    height: auto;\n  }\n\n  .st-approval-diff {\n    grid-template-columns: 1fr;\n  }\n}\n\n@media (pointer: coarse) {\n  .st-color-palette {\n    width: min(320px, calc(100vw - 24px));\n  }\n\n  .st-color-button,\n  .st-color-close,\n  .st-color-custom {\n    min-height: 44px;\n    min-width: 44px;\n  }\n\n  .st-color-range {\n    height: 20px;\n    margin-block: 12px;\n  }\n\n  .st-color-number,\n  .st-color-hex {\n    min-height: 36px;\n    font-size: 16px;\n  }\n}\n";
 
   // src/client.js
   window.__ModuleLoader__.load({
