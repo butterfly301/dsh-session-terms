@@ -413,6 +413,18 @@ test('only user and assistant content in the owning chat flow is highlighted', (
   }
 });
 
+test('DSH 0.3 highlights plain runs and streaming Markdown without chips or tools', (t) => {
+  const f = fixture(
+    t,
+    `<section data-chat-flow-kind="user"><div data-message-bubble data-text-interaction-source>
+    <span class="a1b21G_plainRun extra">API</span><span class="a1b21G_refChip">API</span></div></section>
+    <section data-chat-flow-kind="assistant-step"><div class="xMeOpW_body"><div data-markdown-variant="normal" class="GRA1Wq_markdown">API</div></div></section>
+    <section data-chat-flow-kind="tool"><div class="xMeOpW_body"><div data-markdown-variant="normal">API</div></div></section>`,
+  );
+  f.mount().setTerms([term('api', 'API')]);
+  assert.deepEqual(painted(f.registry), ['API', 'API']);
+});
+
 test('user source is only the host plain text run, excluding JSON and reference labels', (t) => {
   const f = fixture(
     t,

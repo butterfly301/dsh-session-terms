@@ -23,7 +23,8 @@ async function main() {
   const { React, mount, click, button } = await import('./dom.mjs');
   const { SlotRegistry } = loadClient('dsh-client-ui-renderer', (name) => {
     if (name === '@deepseek-ai/cordis') return cordis;
-    if (name === '@deepseek-ai/dsh-client-ui-slots') return { SlotCore: selected.SlotCore };
+    if (name.replace(/\/client$/, '') === '@deepseek-ai/dsh-client-ui-slots')
+      return { SlotCore: selected.SlotCore };
     return require(name);
   });
   const { LocaleRuntime } = loadClient(
@@ -31,8 +32,8 @@ async function main() {
     (name) => {
       // Only the LocaleRuntime export runs. Its settings row and store are unused.
       if (
-        name === '@deepseek-ai/dsh-client-ui-primitives' ||
-        name === '@deepseek-ai/dsh-client-store'
+        name.replace(/\/client$/, '') === '@deepseek-ai/dsh-client-ui-primitives' ||
+        name.replace(/\/client$/, '') === '@deepseek-ai/dsh-client-store'
       )
         return {};
       return require(name);

@@ -8,7 +8,7 @@ The idea came from working with an AI on a codebase full of long component names
 
 ## Install
 
-Compatible with DSH `>=0.2.2-rc.5 <0.3.0-0`. The current integration check runs on `0.2.2-rc.5`.
+Compatible with DSH `>=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.1`. The current integration check runs on `0.3.0-rc.1`.
 
 Install from the DSH plugin manager:
 
@@ -74,7 +74,7 @@ The note is background data, and explicit instructions in the current user messa
 
 ## Compatibility
 
-- Covers DSH `>=0.2.2-rc.5 <0.3.0-0`. Context deduplication, transcript coloring and workspace detection contain host adapters, so run the integration checks after a host upgrade.
+- Covers DSH `>=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.1`. Context deduplication, transcript coloring and workspace detection contain host adapters, so run the integration checks after a host upgrade.
 - A plugin that fully replaces the DSH input area can affect the term bar.
 - The host does not yet expose permanent session deletion, so lineage data is not cleaned automatically.
 

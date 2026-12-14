@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -28,11 +29,12 @@ registerHooks({
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-terms-host-'));
   console.log('temporary storage', temp);
   const requests = [];
+  const splitSessions = fsSync.existsSync(path.join(root, 'dsh-session-store'));
   async function open() {
     const ctx = new Context();
     for (const name of [
       'dsh-llm',
-      'dsh-session',
+      ...(splitSessions ? ['dsh-session-store', 'dsh-session-data-persisted'] : ['dsh-session']),
       'dsh-session-projection',
       'dsh-system-prompt',
       'dsh-tools',
@@ -43,7 +45,13 @@ registerHooks({
       const module = await load(name);
       await ctx.plugin(module.default ?? module, name === 'dsh-system-prompt' ? {} : undefined);
     }
-    await ctx.plugin(await load('dsh-tool-executor-native'));
+    await ctx.plugin(
+      await load(
+        fsSync.existsSync(path.join(root, 'dsh-tool-registry-native'))
+          ? 'dsh-tool-registry-native'
+          : 'dsh-tool-executor-native',
+      ),
+    );
     await ctx.plugin(await load('dsh-storage-json'), { root: temp });
     await ctx.plugin(await load('dsh-storage-domain'), { backend: 'json' });
     class Mock extends LlmAdapter {
@@ -54,11 +62,13 @@ registerHooks({
       }
     }
     ctx.llm.registerAdapter(['host-validation'], new Mock());
-    await ctx.plugin((await load('dsh-agent-loop')).default, { agents: [] });
+    await ctx.plugin((await load('dsh-agent-loop')).default, splitSessions ? {} : { agents: [] });
     await ctx.plugin(host);
     return ctx;
   }
   let ctx;
+  const readSchemas = (agent) =>
+    ctx.tools.schemas ? ctx.tools.schemas(agent) : ctx.tools.getAll(agent);
   const makeAgent = async (ctx, id) =>
     ctx.agents.create({
       sessionId: id,
@@ -87,14 +97,14 @@ registerHooks({
       color: '#2868B4',
     });
     assert.equal(created.ok, true);
-    assert.equal(created.state.terms.length, 1);
-    assert.equal((await command(ctx, b.agent, 'get')).state.terms.length, 0);
+    assert.equal(created.state.all.length, 1);
+    assert.equal((await command(ctx, b.agent, 'get')).state.all.length, 0);
     assert.equal((await command(ctx, a.agent, 'clear', {}, 'session-B')).ok, false);
     const duplicate = await command(ctx, a.agent, 'create', { name: '灯塔', note: '不得覆盖' });
     assert.equal(duplicate.ok, false);
     assert.equal(duplicate.code, 'duplicate-name');
     await command(ctx, a.agent, 'setExpanded', { expanded: true });
-    const schemas = ctx.tools.schemas(a.agent);
+    const schemas = readSchemas(a.agent);
     assert(schemas.some((schema) => schema.name === 'session_terms_lookup'));
     assert.deepEqual(
       schemas.map((schema) => schema.name),
@@ -103,7 +113,7 @@ registerHooks({
     // Permission switches dynamically register and unregister write tools with real dsh-tools.
     assert.equal((await command(ctx, a.agent, 'setPermission', { permission: 'ask' })).ok, true);
     assert.deepEqual(
-      ctx.tools.schemas(a.agent).map((schema) => schema.name),
+      readSchemas(a.agent).map((schema) => schema.name),
       [
         'session_terms_lookup',
         'session_terms_create',
@@ -112,10 +122,10 @@ registerHooks({
       ],
     );
     assert.equal((await command(ctx, a.agent, 'setPermission', { permission: 'allow' })).ok, true);
-    assert.equal(ctx.tools.schemas(a.agent).length, 4);
+    assert.equal(readSchemas(a.agent).length, 4);
     assert.equal((await command(ctx, a.agent, 'setPermission', { permission: 'deny' })).ok, true);
     assert.deepEqual(
-      ctx.tools.schemas(a.agent).map((schema) => schema.name),
+      readSchemas(a.agent).map((schema) => schema.name),
       ['session_terms_lookup'],
     );
     // Cross-scope move into session must preserve expanded: true against real storageDomain Zod validation.
@@ -128,7 +138,7 @@ registerHooks({
     const moved = await command(ctx, a.agent, 'move', {
       fromScope: 'global',
       toScope: 'session',
-      id: globalCreated.state.global.terms[0].id,
+      id: globalCreated.state.all.find((term) => term.scope === 'global').id,
     });
     assert.equal(moved.ok, true);
     assert.equal(moved.state.expanded, true);
@@ -157,13 +167,13 @@ registerHooks({
     ctx = await open();
     const restored = await makeAgent(ctx, 'session/A:测试');
     const state = (await command(ctx, restored.agent, 'get')).state;
-    assert.equal(state.terms[0].name, '灯塔');
-    assert.equal(state.terms[0].note, '登录服务重构项目的代称');
-    assert.equal(state.terms[0].color, '#2868b4');
-    assert.equal(state.terms[1].name, '全局迁入');
+    assert.equal(state.all[0].name, '灯塔');
+    assert.equal(state.all[0].note, '登录服务重构项目的代称');
+    assert.equal(state.all[0].color, '#2868b4');
+    assert.equal(state.all[1].name, '全局迁入');
     assert.equal(state.expanded, true);
     const fork = await makeAgent(ctx, 'fork-new-session');
-    assert.equal((await command(ctx, fork.agent, 'get')).state.terms.length, 0);
+    assert.equal((await command(ctx, fork.agent, 'get')).state.all.length, 0);
     await fork.dispose();
     await restored.dispose();
     console.log(

@@ -45,6 +45,17 @@ for (const asset of candidates) {
   };
   break;
 }
+if (!selected) {
+  const bundle = readBounded(path.join(modules, 'dsh-client-ui-slots/lib/client.js'));
+  const { SlotCore } = loadClient('dsh-client-ui-slots', require);
+  if (SlotCore)
+    selected = {
+      SlotCore,
+      bundle,
+      asset: 'dsh-client-ui-slots/lib/client.js',
+      sha256: crypto.createHash('sha256').update(bundle).digest('hex'),
+    };
+}
 assert(selected, 'Installed frontend must expose SlotCore');
 
 function loadClient(packageName, resolve, globals = {}) {
@@ -79,7 +90,13 @@ function verifyTranscriptMarkers() {
   const selector = /const STREAM_BODY =\s*'([^']+)'/.exec(source)?.[1];
   assert(selector, 'Streaming selector must remain inspectable');
   const bodyClass = /^\.([\w-]+) > /.exec(selector)?.[1];
-  const markdownClass = /"(_markdown_\w+_\d+)"/.exec(selected.bundle)?.[1];
+  const modern = selected.asset === 'dsh-client-ui-slots/lib/client.js';
+  const primitives = modern
+    ? readBounded(path.join(modules, 'dsh-client-ui-primitives/lib/client.js'), 6 * 1024 * 1024)
+    : selected.bundle;
+  const markdownClass = modern
+    ? /"markdown":`([\w-]+_markdown)`/.exec(primitives)?.[1]
+    : /"(_markdown_\w+_\d+)"/.exec(selected.bundle)?.[1];
   assert(
     bodyClass && markdownClass,
     'Installed assistant and Markdown classes must be identifiable',
@@ -92,10 +109,15 @@ function verifyTranscriptMarkers() {
     const body = dom.window.document.createElement('div');
     body.className = bodyClass;
     const markdown = body.appendChild(dom.window.document.createElement('div'));
+    if (modern) {
+      assert(primitives.includes('"data-markdown-variant":variant'));
+      markdown.setAttribute('data-markdown-variant', 'normal');
+    }
     markdown.className = markdownClass;
     assert(markdown.matches(selector), 'Fallback must match the installed Markdown token');
     markdown.className = `extra ${markdownClass} another`;
     assert(markdown.matches(selector), 'Extra host classes must preserve the Markdown token');
+    markdown.removeAttribute('data-markdown-variant');
     markdown.className = `prefix${markdownClass}`;
     assert(!markdown.matches(selector), 'An embedded class fragment is not a Markdown token');
   } finally {
@@ -105,9 +127,14 @@ function verifyTranscriptMarkers() {
     path.join(modules, 'dsh-client-ui-chat/src/client/chat/UserContent.tsx'),
   );
   assert(user.includes('data-message-bubble="" data-text-interaction-source=""'));
-  const userClass = /const USER_TEXT = '[^']*\.([\w-]+)'/.exec(source)?.[1];
+  const userClass = modern
+    ? /"plainRun":`([\w-]+_plainRun)`/.exec(primitives)?.[1]
+    : /\.(\w*plainRun_\w+)/.exec(source)?.[1];
   assert(
-    userClass && selected.bundle.includes(`"${userClass}"`),
+    userClass &&
+      (modern
+        ? source.includes('[class$="_plainRun"]')
+        : selected.bundle.includes(`"${userClass}"`)),
     'User plain-text class must exist in installed frontend',
   );
   const slots = readBounded(
@@ -128,7 +155,8 @@ async function main() {
   const cordis = await import(pathToFileURL(path.join(modules, 'cordis/lib/index.js')).href);
   const { SlotRegistry } = loadClient('dsh-client-ui-renderer', (name) => {
     if (name === '@deepseek-ai/cordis') return cordis;
-    if (name === '@deepseek-ai/dsh-client-ui-slots') return { SlotCore: selected.SlotCore };
+    if (name.replace(/\/client$/, '') === '@deepseek-ai/dsh-client-ui-slots')
+      return { SlotCore: selected.SlotCore };
     return require(name);
   });
   const { createClientPlugin } = await import('../src/client/plugin.mjs');

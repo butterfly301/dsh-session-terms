@@ -1874,8 +1874,8 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   // src/client/highlight.mjs
   var CHAT = '[data-conversation-region="chat"]';
   var FLOW = "[data-chat-flow-kind]";
-  var STREAM_BODY = '.xMeOpW_body > :is([class^="_markdown_"], [class*=" _markdown_"])';
-  var USER_TEXT = "[data-message-bubble] ._plainRun_fbulu_6";
+  var STREAM_BODY = '.xMeOpW_body > :is([class^="_markdown_"], [class*=" _markdown_"], [data-markdown-variant])';
+  var USER_TEXT = '[data-message-bubble] :is(._plainRun_fbulu_6, [class$="_plainRun"], [class*="_plainRun "])';
   var SOURCES = `${USER_TEXT}, [data-text-interaction-source], ${STREAM_BODY}`;
   var EXCLUDED = [
     "pre",
@@ -1940,6 +1940,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       "data-chat-flow-kind",
       "data-conversation-region",
       "data-message-bubble",
+      "data-markdown-variant",
       "data-composer-seat",
       "data-text-interaction-surface",
       "data-code-block-content",

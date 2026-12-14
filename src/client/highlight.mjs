@@ -7,8 +7,10 @@ const FLOW = '[data-chat-flow-kind]';
 // MarkdownText's CSS-module `markdown` token changes hashes between builds.
 // This private fallback accepts that token only as a direct assistant-body child;
 // validation/selection-slot-feasibility.cjs checks the installed owner contract.
-const STREAM_BODY = '.xMeOpW_body > :is([class^="_markdown_"], [class*=" _markdown_"])';
-const USER_TEXT = '[data-message-bubble] ._plainRun_fbulu_6';
+const STREAM_BODY =
+  '.xMeOpW_body > :is([class^="_markdown_"], [class*=" _markdown_"], [data-markdown-variant])';
+const USER_TEXT =
+  '[data-message-bubble] :is(._plainRun_fbulu_6, [class$="_plainRun"], [class*="_plainRun "])';
 const SOURCES = `${USER_TEXT}, [data-text-interaction-source], ${STREAM_BODY}`;
 const EXCLUDED = [
   'pre',
@@ -73,6 +75,7 @@ const OBSERVE_OPTIONS = {
     'data-chat-flow-kind',
     'data-conversation-region',
     'data-message-bubble',
+    'data-markdown-variant',
     'data-composer-seat',
     'data-text-interaction-surface',
     'data-code-block-content',

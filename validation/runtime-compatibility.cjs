@@ -18,7 +18,7 @@ assert.equal(
   undefined,
   `Plugin Manager must load the plugin on installed DSH ${runtime} without an exemption`,
 );
-for (const version of ['0.2.2-rc.5', '0.2.2', '0.2.3']) {
+for (const version of ['0.2.2-rc.5', '0.2.2', '0.2.3', '0.3.0-rc.1']) {
   assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version);
   assert.equal(
     evaluatePluginCompatibility({ ...manifest, engines: {} }, {}, version),
