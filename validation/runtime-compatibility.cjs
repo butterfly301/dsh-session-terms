@@ -18,7 +18,16 @@ assert.equal(
   undefined,
   `Plugin Manager must load the plugin on installed DSH ${runtime} without an exemption`,
 );
-for (const version of ['0.2.2-rc.5', '0.2.2', '0.2.3', '0.3.0-rc.1']) {
+for (const version of [
+  '0.2.2-rc.5',
+  '0.2.2',
+  '0.2.3',
+  '0.3.0-rc.1',
+  '0.3.0-rc.2',
+  '0.3.0',
+  '0.3.1-rc.1',
+  '0.3.9',
+]) {
   assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version);
   assert.equal(
     evaluatePluginCompatibility({ ...manifest, engines: {} }, {}, version),
@@ -26,7 +35,15 @@ for (const version of ['0.2.2-rc.5', '0.2.2', '0.2.3', '0.3.0-rc.1']) {
     `Host peer requirements must also accept ${version}`,
   );
 }
-for (const version of ['0.2.1', '0.2.2-rc.1', '0.2.2-rc.3', '0.3.0-alpha.1', '0.3.0', '1.0.0'])
+for (const version of [
+  '0.2.1',
+  '0.2.2-rc.1',
+  '0.2.2-rc.3',
+  '0.3.0-alpha.1',
+  '0.4.0-alpha.1',
+  '0.4.0',
+  '1.0.0',
+])
   assert.ok(evaluatePluginCompatibility(manifest, {}, version), version);
 for (const dependency of manifest.dsh.client.inject) {
   assert.ok(
