@@ -84,6 +84,7 @@ From a clone of the repository:
 
 ```bash
 npm ci --legacy-peer-deps
+npm run typecheck
 npm test
 npm run format:check
 ```

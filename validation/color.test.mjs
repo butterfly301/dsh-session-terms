@@ -1,9 +1,11 @@
+import { sessionWire } from './session-wire.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isTermColor, TERM_COLOR_PATTERN, TERM_COLOR_LENGTH } from '../src/color.mjs';
 import { createTermsStore } from '../src/client/state.mjs';
 
 const validColors = ['#000000', '#ffffff', '#FFFFFF', '#aB09eF'];
+/** @type {unknown[]} */
 const invalidColors = [
   '',
   '#',
@@ -69,14 +71,14 @@ test('client state accepts legacy and nullable colors, preserves casing, and rej
   const entry = { id: 'term', name: 'term', note: '', version: 1, order: 0 };
   const legacy = { revision: 0, expanded: false, terms: [entry] };
   let state = legacy;
-  const store = createTermsStore('colors', async () => ({ ok: true, state }));
+  const store = createTermsStore('colors', async () => ({ ok: true, state: sessionWire(state) }));
   try {
     assert.equal(await store.load(), true);
-    assert.equal(Object.hasOwn(store.getSnapshot().data.terms[0], 'color'), false);
+    assert.equal(Object.hasOwn(store.getSnapshot().data.session.terms[0], 'color'), false);
     for (const color of [undefined, null, ...validColors]) {
       state = { ...legacy, terms: [{ ...entry, color }] };
       assert.equal(await store.load(), true);
-      assert.equal(store.getSnapshot().data.terms[0].color, color);
+      assert.equal(store.getSnapshot().data.session.terms[0].color, color);
     }
     const accepted = store.getSnapshot().data;
     for (const color of invalidColors.filter((value) => value != null)) {

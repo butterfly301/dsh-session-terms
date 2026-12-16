@@ -8,10 +8,7 @@ export function matches(term, query) {
 
 /** Library terms of one scope, sorted, from an aggregate snapshot. */
 export function termsOfScope(data, scope) {
-  if (!data) return [];
-  if (scope === 'global') return data.global.terms;
-  if (scope === 'project') return data.project?.terms ?? [];
-  return data.session.terms;
+  return data?.[scope]?.terms ?? [];
 }
 
 export function reorder(store, scope, sourceId, targetId) {
@@ -24,8 +21,6 @@ export function reorder(store, scope, sourceId, targetId) {
   if (from < 0 || to < 0) return;
   ids.splice(from, 1);
   ids.splice(to, 0, sourceId);
-  // A layer without a workspace cannot be reordered.
-  if (scope === 'project' && !data.project) return;
   void store.mutate('reorder', { scope, ids });
 }
 
@@ -106,12 +101,12 @@ export function collectSelection({ readText, clearSelection, dismiss }, store) {
   }
   const name = text.trim();
   const data = store.getSnapshot().data;
-  const sessionTerms = data?.session?.terms ?? data?.terms ?? [];
+  const sessionTerms = termsOfScope(data, 'session');
   const existing = sessionTerms.find((term) => term.name === name);
   if (existing) {
     store.openEditor({ term: existing });
   } else {
-    const lower = data?.all?.find(
+    const lower = data?.all.find(
       (term) => term.scope !== 'session' && term.name === name && !term.shadowedBy,
     );
     store.openEditor({

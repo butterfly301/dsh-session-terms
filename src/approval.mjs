@@ -67,10 +67,10 @@ export function createApprovalQueue() {
           selectedIndexes: Array.isArray(payload.selectedIndexes)
             ? payload.selectedIndexes
             : undefined,
-          complete: () => entry.finish(),
+          complete: entry.finish,
         });
         let timer;
-        await Promise.race([
+        const failure = await Promise.race([
           entry.done,
           new Promise((resolveTimeout) => {
             timer = setTimeout(resolveTimeout, 5000);
@@ -78,6 +78,7 @@ export function createApprovalQueue() {
           }),
         ]);
         clearTimeout(timer);
+        if (failure) throw failure;
       } else {
         entry.finish();
         entry.settle({ decision: 'reject', reason: payload.reason ?? '' });

@@ -2,7 +2,7 @@
 
 ## 宿主接入
 
-插件以独立 bundle 安装，声明兼容 DSH `>=0.2.2-rc.5 <0.3.0-0`，集成检查使用 `0.2.2-rc.5`。客户端清单使用带 `@deepseek-ai/` 前缀的模块标识声明加载依赖。
+插件以独立 bundle 安装。支持的 DSH 版本以 [package.json](../package.json) 中的 `engines.dsh` 为准。客户端清单使用带 `@deepseek-ai/` 前缀的模块标识声明加载依赖。
 
 输入区使用 `conversation.input.dock` 槽位，`order` 为 30。术语栏占据输入卡片前的一行布局空间，首条消息前同样显示。其他插件替换默认输入区时可能影响该槽位显示。
 
@@ -22,18 +22,24 @@
 
 ## 存储与数据模型
 
-`storageDomain` 从版本 1 升到版本 2，并用 `compatibleVersions: [1]` 读取旧记录。保留 `sessions` 表结构，新增 `globals`、`projects` 与 `settings` 三张表。`sessions` 保存词条与展开状态，按对话谱系键寻址；`globals` 固定单条记录；`projects` 按 `project:<workspaceId>` 寻址；`settings` 保存三档权限。
+存储域 v3 兼容 v1、v2，保留原有记录结构。`sessions` 保存词条与展开状态，按对话谱系键寻址。`globals` 固定单条记录，`projects` 按 `project:<workspaceId>` 寻址，`settings` 保存三档权限。新增的 `moves` 表只在跨库移动期间保存操作 ID、源和目标记录键、修订号、词条 ID 以及目标库此前是否存在，不保存词条正文。升级前建议备份数据，旧版插件可能无法打开 v3 存储域。
 
-逻辑键以 base64url 编码后落盘，与旧记录一致。词条域、命令与查询工具的注册在 [index.js](../index.js)。
+逻辑键以 base64url 编码后落盘，与旧记录一致。插件前后端随同一版本发布。修改命令协议时，同时更新发送端、接收端和测试样例。存储格式的兼容性单独维护。
 
 ## 模块
 
 | 模块 | 职责 |
 | --- | --- |
-| [index.js](../index.js) | 存储域 v2、命令协议、工具注册、权限同步、工作区与谱系清理 |
+| [index.js](../index.js) | 存储域 v3、启动恢复、Agent 生命周期与工具权限同步 |
+| [move-journal.mjs](../src/move-journal.mjs) | 跨库移动的持久化日志、回滚与重启恢复 |
+| [command.mjs](../src/command.mjs) | 解析客户端命令、检查会话与项目、返回快照和稳定错误码 |
+| [agent-tools.mjs](../src/agent-tools.mjs) | 查询、写入、审批与模型可见的结果 |
+| [sessions.mjs](../src/sessions.mjs) | 解析会话与工作区，触发迁移和清理 |
+| [snapshot.mjs](../src/snapshot.mjs) | 前后端共用的快照结构、传输格式、校验与展示数据转换 |
 | [terms.mjs](../src/terms.mjs) | 词条数据、单库变更、渲染与错误类型 |
 | [scopes.mjs](../src/scopes.mjs) | 三层合并：生效列表、分组视图与完整列表 |
-| [repository.mjs](../src/repository.mjs) | 多表仓库、固定锁序的跨层迁移、权限读写、迁移与清理 |
+| [repository.mjs](../src/repository.mjs) | 多表读写、写入锁、跨层移动与权限检查 |
+| [maintenance.mjs](../src/maintenance.mjs) | 临时会话记录迁移、孤立词库和权限清理 |
 | [identity.mjs](../src/identity.mjs) | 谱系键：首条用户消息、哈希与解析缓存 |
 | [color.mjs](../src/color.mjs) | 前后端共用的颜色格式规则 |
 | [context.mjs](../src/context.mjs) | 模型请求中的术语匹配与上下文去重 |
@@ -55,9 +61,17 @@
 
 ## 数据与并发
 
+客户端通过 `get` 获取各层修订号和一份 `all` 列表。列表保留被覆盖的词条，`shadowedBy` 标记覆盖来源。术语栏显示生效词条，管理器能查看完整列表。侧栏单独调用 `getWorkspace` 读取指定项目。
+
+轮询通过 `probe` 比较项目 ID 和总修订号。项目变化时即使总修订号相同也重新加载，并取消旧项目的撤销操作。会话界面发起项目写入时携带 `expectedProjectId`，避免在尚未刷新时写错项目。
+
 Host 按谱系键保存会话库，同一术语库的写入串行执行。单库写入按 `table:record` 排队；跨层迁移涉及源库与目标库，按 `global → project → session` 固定顺序取队列，避免相反方向的迁移互相等待。
 
-`expectedRevision` 校验目标库的修订号；编辑携带的 `expectedVersion` 固定为打开词条时的版本。冲突时刷新数据，保留未保存草稿，由用户载入最新内容后继续编辑。原词条已删除时草稿可转为新增。
+单库变更用 `expectedRevision` 校验词库修订号。编辑和移动用 `expectedVersion` 校验词条版本。跨层移动按 ID 定位原词条，名称仅用于重命名。冲突时刷新数据并保留草稿。原词条已删除时草稿可转为新增。
+
+跨库移动先写日志，再向目标库追加词条，最后从源库移除词条。源库写入成功即提交。写入期间，仓库读取仍返回移动前的内容。提交或回滚完成后删除日志。
+
+若进程中断，插件在注册命令、工具和清理任务前处理未完成日志。只有当源库修订号未变且仍持有词条、目标库修订号恰好增加一次且末项 ID 匹配，才撤销追加。目标库原本不存在时删除新记录。已提交的移动保留。若后续编辑导致修订号不匹配，保留现有数据，避免覆盖新修改。恢复写入失败时保留日志，待存储服务恢复后重启插件重试。
 
 客户端在订阅会话、窗口回到前台、写入完成和管理面板打开时刷新。写入期间的刷新请求合并排队。无订阅者的缓存闲置一分钟后释放，正在进行的请求完成后再释放。
 
@@ -65,7 +79,7 @@ Host 按谱系键保存会话库，同一术语库的写入串行执行。单库
 
 ## 权限与审批
 
-写入工具在执行时实时读取最新权限。不给权限直接返回错误；完全权限直接写入；每次审批则调用 [approval.mjs](../src/approval.mjs)，挂起执行并发布审批卡片。客户端轮询快照发现待审批项，通过 `resolveApproval` 命令提交同意、拒绝或逐项勾选结果。
+写入工具在执行时读取权限。权限为 `ask` 时，[approval.mjs](../src/approval.mjs) 挂起执行并发布审批卡片。客户端监听工具事件刷新快照，通过 `resolveApproval` 提交决定。写入取得锁后再次核对会话、项目和权限版本。审批期间词条发生变化时，更新、移动和删除会返回冲突。
 
 宿主把完全权限预设与永不审批绑在一起，审批请求在瀑布分发前就返回拒绝，插件无法借宿主弹窗。因此审批卡片是插件自己的门槛，宿主处于完全权限时同样严格拦截。子代理不注册写入工具。
 
@@ -73,7 +87,7 @@ Host 按谱系键保存会话库，同一术语库的写入串行执行。单库
 
 工作区清理读取完整工作区列表，把 `projects` 与 `settings` 中不再存在的 `project:` 记录删除。空列表只在本次进程已见过非空列表后才被信任，避免注册表启动期间误删。宿主删除工作区记录时发出 `domain/changed` 事件，插件据此再次触发清理。
 
-宿主没有永久删除会话的接口，`session/disposed` 在进程退出时同样触发，因此谱系词条不做自动清理。只读清理 `session:<id>` 形式的记录，条件是标识不在存活会话与持久化会话集合中。工作区或会话列表读取失败时不执行任何删除。
+宿主退出时也会触发 `session/disposed`，因此保留谱系词条。仅当会话 ID 同时不在存活和持久化会话集合中，才清理对应的 `session:<id>` 词库与权限记录。会话列表读取失败时跳过删除，在下一次 `get` 时重试。
 
 ## 上下文去重
 
@@ -97,7 +111,7 @@ npm run build
 
 [构建脚本](../scripts/build.mjs)发现语言资源，校验翻译键与占位符，再由 esbuild 将客户端 ESM、语言数据和 CSS 打包为根目录的 [client.js](../client.js)。修改界面时编辑源码，运行时 React 由宿主提供。
 
-npm 的 `prepack` 自动执行构建。发布文件由 [package.json](../package.json) 的 `files` 白名单控制，包含运行入口、Host 模块、语言资源、图标、说明与许可证。新增 Host 模块必须同时加入白名单，否则安装后缺少依赖。
+npm 的 `prepack` 自动执行构建。[package.json](../package.json) 的 `files` 用 `src/*.mjs` 收录顶层模块。浏览器组件放在 `src/client/`，由构建脚本打包到根目录的 `client.js`。新增子目录时检查 `npm pack --dry-run` 输出。
 
 ## 测试
 
@@ -105,9 +119,12 @@ npm 的 `prepack` 自动执行构建。发布文件由 [package.json](../package
 
 ```bash
 npm ci --legacy-peer-deps
+npm run typecheck
 npm test
 npm run format:check
 ```
+
+[CI](../.github/workflows/ci.yml) 使用 Node.js 24。`npm run typecheck` 先检查入口、全部手写 JavaScript 源码、构建脚本和测试，再对作用域、快照、颜色、文本匹配和移动日志执行严格检查。配置见 [tsconfig.json](../tsconfig.json) 和 [tsconfig.strict.json](../tsconfig.strict.json)。[宿主声明](../types/host.d.ts) 只描述插件使用的接口，实际宿主行为仍需集成验证。修改浏览器代码后需同步提交重新生成的 `client.js`。
 
 普通测试覆盖三层合并与覆盖恢复、跨层迁移防冲突、固定锁序并发、首条消息前迁移、工作区与降级清理、权限三档、动态工具注册、审批同意与拒绝、子代理隔离、上下文去重、语言资源和 Host 协议。编辑器、管理窗口、权限徽标与选择入口通过 React 和 jsdom 挂载验证。jsdom 中的 popover 方法由测试模拟，遮罩、布局、滚轮手势与焦点需在浏览器中验证。
 

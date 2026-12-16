@@ -20,7 +20,7 @@ test('picker Hex accepts six RGB digits and rejects partial, alpha and CSS value
 });
 
 test('HSV conversions match primary colors, gray, white and black without alpha', () => {
-  for (const [hex, hsv] of [
+  for (const [hex, hsv] of /** @type {const} */ ([
     ['#ff0000', { h: 0, s: 100, v: 100 }],
     ['#ffff00', { h: 60, s: 100, v: 100 }],
     ['#00ff00', { h: 120, s: 100, v: 100 }],
@@ -29,7 +29,7 @@ test('HSV conversions match primary colors, gray, white and black without alpha'
     ['#ff00ff', { h: 300, s: 100, v: 100 }],
     ['#ffffff', { h: 0, s: 0, v: 100 }],
     ['#000000', { h: 0, s: 0, v: 0 }],
-  ]) {
+  ])) {
     assert.deepEqual(rgbToHsv(hexToRgb(hex)), hsv);
     assert.equal(rgbToHex(hsvToRgb(hsv)), hex);
   }

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, copyFile, rm, writeFile } from 'node:fs/promises';
+import { readdir, mkdir, mkdtemp, copyFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -83,7 +83,7 @@ function dictionary(language) {
 export async function withFixture(run) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-terms-host-'));
   try {
-    await run(root);
+    return await run(root);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -94,23 +94,15 @@ export async function withFixture(run) {
  * @param {string} root - fixture directory created by withFixture.
  * @param {string} defaultLocale - locale/config.json default.
  * @param {Map<string, {time: number, text: string}>} openings - first user messages per session.
- * @param {{agents?: object[], permission?: string}} options
+ * @param {{agents?: object[], permission?: string,workspaces?:object[], sessionPersistence?:{list:Function}}} options
  */
 export async function openHost(root, defaultLocale, openings = new Map(), options = {}) {
   await mkdir(join(root, 'src'));
   await mkdir(join(root, 'locale'));
   await copyFile(new URL('../index.js', import.meta.url), join(root, 'index.mjs'));
-  for (const name of [
-    'terms.mjs',
-    'identity.mjs',
-    'color.mjs',
-    'matching.mjs',
-    'i18n.mjs',
-    'scopes.mjs',
-    'repository.mjs',
-    'approval.mjs',
-  ])
-    await copyFile(new URL(`../src/${name}`, import.meta.url), join(root, 'src', name));
+  for (const name of await readdir(new URL('../src/', import.meta.url)))
+    if (name.endsWith('.mjs'))
+      await copyFile(new URL(`../src/${name}`, import.meta.url), join(root, 'src', name));
   await writeFile(
     join(root, 'locale', 'config.json'),
     JSON.stringify({ defaultLocale }, null, 2),
@@ -132,7 +124,10 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
   };
   const hook = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL === hostURL && Object.hasOwn(doubles, specifier))
+      if (
+        context.parentURL?.startsWith(new URL('.', hostURL).href) &&
+        Object.hasOwn(doubles, specifier)
+      )
         return { url: asModule(doubles[specifier]), shortCircuit: true };
       return next(specifier, context);
     },
@@ -177,8 +172,11 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
     projects: makeTable(),
     globals: makeTable(),
     settings: makeTable(),
+    moves: makeTable(),
   };
-  let command, section;
+  /** @type {FixtureCommand} */
+  let command;
+  let section;
   const tools = new Map();
   const makeAgent = (id = 'session-A', header = {}) => ({
     session: { id, header },
@@ -243,6 +241,7 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
         },
       },
       agents: { list: () => agents },
+      sessionPersistence: options.sessionPersistence,
       workspaceRegistry: { list: () => workspaces },
       sessionQuery: {
         async observeSession(sessionId) {
@@ -298,7 +297,7 @@ export async function openHost(root, defaultLocale, openings = new Map(), option
     setFailure(error) {
       failure = error;
     },
-    request(agent, action, payload = {}, locale) {
+    request(agent, action, payload = {}, locale = undefined) {
       return command.handler({
         agent,
         rawInput: JSON.stringify({ action, payload, ...(locale ? { locale } : {}) }),

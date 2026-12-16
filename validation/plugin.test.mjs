@@ -1,3 +1,5 @@
+import { html, inputField } from './dom.mjs';
+import { sessionWire } from './session-wire.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -27,7 +29,7 @@ function host() {
           let result;
           try {
             if (action !== 'get') data = changeState(data, action, payload);
-            result = { ok: true, state: data };
+            result = { ok: true, state: sessionWire(data) };
           } catch (error) {
             result = { ok: false, code: error.code };
           }
@@ -149,7 +151,7 @@ test('actual registered selection actions leave the editor in the dock after dis
     await click(button(mounted.container, 'pin'));
     assert.equal(selectionCleared, true);
     assert.equal(mounted.container.querySelector('.st-selection-actions'), null);
-    assert.equal(mounted.container.querySelector('dialog input').value, 'Selected term');
+    assert.equal(inputField(mounted.container, 'dialog input').value, 'Selected term');
     await click(button(mounted.container, 'save'));
     assert.equal(current.data().terms[0].name, 'Selected term');
     assert.equal(mounted.container.querySelector('dialog'), null);
@@ -200,18 +202,18 @@ test('new selections replace the open draft and session switches isolate dock st
   const mounted = await mount(React.createElement(Conversation));
   try {
     await click(button(mounted.container, 'add'));
-    assert.equal(mounted.container.querySelector('dialog input').value, '');
+    assert.equal(inputField(mounted.container, 'dialog input').value, '');
     await React.act(async () => {
       showSelection('Alpha');
     });
     await click(button(mounted.container, 'pin'));
-    assert.equal(mounted.container.querySelector('dialog input').value, 'Alpha');
+    assert.equal(inputField(mounted.container, 'dialog input').value, 'Alpha');
     await input(mounted.container.querySelector('textarea'), 'Alpha draft');
     await React.act(async () => {
       showSelection('Beta');
     });
     await click(button(mounted.container, 'pin'));
-    assert.equal(mounted.container.querySelector('dialog input').value, 'Beta');
+    assert.equal(inputField(mounted.container, 'dialog input').value, 'Beta');
     assert.equal(mounted.container.querySelector('textarea').value, '');
     await click(button(mounted.container, 'save'));
     assert.deepEqual(
@@ -234,8 +236,7 @@ test('registered dock scopes colors to its session and releases highlights when 
   const previousCSS = window.CSS;
   const previousHighlight = window.Highlight;
   const highlights = new Map([['other-plugin', new Set()]]);
-  window.CSS = { highlights };
-  window.Highlight = class extends Set {};
+  Object.assign(window, { CSS: { highlights }, Highlight: class extends Set {} });
   const current = host();
   await current.ctx.remote.commands.execute(
     'A',
@@ -280,7 +281,7 @@ test('registered dock scopes colors to its session and releases highlights when 
     assert.equal(ownedKeys().length, 1);
     const initial = ownedKeys()[0];
     assert.equal([...highlights.get(initial)][0].toString(), '灯塔');
-    assert.equal(mounted.container.querySelector('.st-chip').style.color, 'rgb(40, 104, 180)');
+    assert.equal(html(mounted.container, '.st-chip').style.color, 'rgb(40, 104, 180)');
     await React.act(async () => {
       changeSession('B');
     });
@@ -431,6 +432,7 @@ test('rc3 continuable sessions admit selection actions without the removed paren
 });
 
 test('published artifact registers successfully and requests only the host React module', async () => {
+  /** @type {ClientDeclaration} */
   let declaration;
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
   runInNewContext(source, {

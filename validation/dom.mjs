@@ -54,6 +54,20 @@ export async function mount(element) {
   };
 }
 
+/** @param {ParentNode} root @param {string} selector */
+export function html(root, selector) {
+  const element = root.querySelector(selector);
+  assert(element instanceof HTMLElement, 'Expected HTML element: ' + selector);
+  return element;
+}
+
+/** @param {ParentNode} root @param {string} selector */
+export function inputField(root, selector) {
+  const element = root.querySelector(selector);
+  if (!element) return null;
+  assert(element instanceof HTMLInputElement);
+  return element;
+}
 export async function click(element) {
   assert(element, 'expected clickable element');
   await React.act(async () => {

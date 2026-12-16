@@ -189,17 +189,6 @@ export function createClientPlugin({ React, resources, styles }) {
       // effect below runs.
       let translate = localize;
 
-      /** The newest live Session; the sidebar commands need one channel. */
-      function currentSessionId() {
-        try {
-          const snapshot = ctx.sessions.list.getSnapshot();
-          for (const id of snapshot.ids ?? []) if (ctx.sessions.binding(id)) return id;
-          return (snapshot.ids ?? [])[0];
-        } catch {
-          return undefined;
-        }
-      }
-
       function SidebarPage(props) {
         const t = props?.t ?? translate;
         const list = React.useSyncExternalStore(
@@ -207,7 +196,8 @@ export function createClientPlugin({ React, resources, styles }) {
           ctx.sessions.list.getSnapshot,
           ctx.sessions.list.getSnapshot,
         );
-        const sessionId = currentSessionId();
+        const ids = list.ids;
+        const sessionId = ids.find((id) => ctx.sessions.binding(id)) ?? ids[0];
         return h(Sidebar, {
           sessionId,
           request,

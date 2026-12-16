@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "types": ["node"]
+  },
+  "include": [
+    "src/scopes.mjs",
+    "src/snapshot.mjs",
+    "src/color.mjs",
+    "src/matching.mjs",
+    "src/move-journal.mjs"
+  ]
+}

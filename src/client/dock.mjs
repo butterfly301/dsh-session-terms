@@ -1,3 +1,6 @@
+import { PERMISSION_LABEL, SCOPE_LABEL } from './common.mjs';
+import { SCOPES } from '../scopes.mjs';
+import { PERMISSION_LEVELS } from '../snapshot.mjs';
 import { createTermHighlighter } from './highlight.mjs';
 import { createApprovalCards } from './approval.mjs';
 import {
@@ -7,13 +10,6 @@ import {
   quoteSelection,
   scrollCollapsedTerms,
 } from './interactions.mjs';
-
-const SCOPE_LABEL = { session: 'scopeSession', project: 'scopeProject', global: 'scopeGlobal' };
-const PERMISSION_LABEL = {
-  deny: 'permissionDeny',
-  ask: 'permissionAsk',
-  allow: 'permissionAllow',
-};
 
 export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInput }) {
   const h = React.createElement;
@@ -155,7 +151,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
         ? h(
             'div',
             { className: 'st-perm-menu', role: 'menu' },
-            ['deny', 'ask', 'allow'].map((level) =>
+            PERMISSION_LEVELS.map((level) =>
               h(
                 'button',
                 {
@@ -249,9 +245,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
         onContext: setContextTerm,
         t,
       });
-    const collapsedChips = data
-      ? (data.effective ?? []).map((term) => chipFor(term, term.scope))
-      : null;
+    const collapsedChips = data ? data.effective.map((term) => chipFor(term, term.scope)) : null;
     const undo = () =>
       button(t('undo'), () => void store.mutate('restore', state.undo), { disabled: busy });
     const retry = () => button(t('retry'), () => void store.load(), { disabled: busy });
@@ -264,10 +258,7 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
             errorText(state.error, t),
           )
         : h('span', { className: 'st-status', role: 'status' }, t('loading'));
-    const groups = data?.groups ?? { session: [], project: [], global: [] };
-    const hasMatches = ['session', 'project', 'global'].some((scope) =>
-      (groups[scope] ?? []).some((term) => matches(term, query)),
-    );
+    const hasMatches = data?.effective.some((term) => matches(term, query));
 
     return h(
       React.Fragment,
@@ -346,11 +337,11 @@ export function createDock({ React, useTerms, ui, TermEditor, Manager, focusInpu
               h(
                 'div',
                 { className: 'st-groups' },
-                ['session', 'project', 'global'].map((scope) =>
+                SCOPES.map((scope) =>
                   h(Group, {
                     key: scope,
                     scope,
-                    terms: groups[scope] ?? [],
+                    terms: data.groups[scope],
                     query,
                     chipFor,
                     t,

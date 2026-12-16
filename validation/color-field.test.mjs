@@ -1,3 +1,4 @@
+import { html, inputField } from './dom.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { React, mount, input, click, button } from './dom.mjs';
@@ -50,10 +51,7 @@ test('swatch opens presets first and choosing a preset applies it and restores f
     await click(choices[0]);
     assert.deepEqual(f.values, ['#e53935']);
     assert.equal(f.container.querySelector('.st-color-popover'), null);
-    assert.equal(
-      f.container.querySelector('.st-color-swatch').style.backgroundColor,
-      'rgb(229, 57, 53)',
-    );
+    assert.equal(html(f.container, '.st-color-swatch').style.backgroundColor, 'rgb(229, 57, 53)');
     assert.equal(document.activeElement, button(f.container, 'color'));
     await click(button(f.container, 'color'));
     assert.equal(f.container.querySelectorAll('.st-color-preset[aria-pressed="true"]').length, 1);
@@ -74,13 +72,13 @@ test('custom action replaces the palette with the detailed picker without changi
   const f = await controlled('#2868b4');
   try {
     await click(button(f.container, 'color'));
-    assert.equal(f.container.querySelector('.st-color-hex'), null);
+    assert.equal(inputField(f.container, '.st-color-hex'), null);
     await click(button(f.container, 'customColor'));
     assert.equal(f.container.querySelectorAll('.st-color-popover').length, 1);
     assert.equal(f.container.querySelector('.st-color-palette'), null);
     assert.equal(f.container.querySelector('.st-color-preset'), null);
     assert(f.container.querySelector('.st-color-sv'));
-    assert.equal(f.container.querySelector('.st-color-hex').value, '#2868B4');
+    assert.equal(inputField(f.container, '.st-color-hex').value, '#2868B4');
     assert.equal(f.container.querySelector('.st-color-percentages'), null);
     assert.equal(f.container.querySelector('.st-color-state'), null);
     assert.equal(
@@ -112,8 +110,8 @@ test('default swatch follows theme text, custom color stays fixed, reset immedia
     });
   }
   const mounted = await mount(React.createElement(Controlled));
-  const picker = () => mounted.container.querySelector('.st-color-swatch');
-  const preview = () => mounted.container.querySelector('.st-color-preview');
+  const picker = () => html(mounted.container, '.st-color-swatch');
+  const preview = () => html(mounted.container, '.st-color-preview');
   try {
     assert.equal(picker().style.backgroundColor, 'rgb(17, 34, 51)');
     assert.equal(window.getComputedStyle(preview()).color, 'rgb(17, 34, 51)');
@@ -150,12 +148,15 @@ test('color field releases theme observation on custom selection and unmount', a
       this.observer = new Original(callback);
       this.watching = false;
     }
-    observe(...args) {
+    observe(target, options) {
       if (!this.watching) {
         active++;
         this.watching = true;
       }
-      this.observer.observe(...args);
+      this.observer.observe(target, options);
+    }
+    takeRecords() {
+      return this.observer.takeRecords();
     }
     disconnect() {
       if (this.watching) {
@@ -190,7 +191,7 @@ test('color field releases theme observation on custom selection and unmount', a
 
 test('custom picker keeps RGB, hue, SV keyboard controls and Hex synchronized without removed fields', async () => {
   const f = await controlled();
-  const field = (label) => f.container.querySelector(`[aria-label="${label}"]`);
+  const field = (label) => inputField(f.container, `[aria-label="${label}"]`);
   try {
     await openCustom(f.container);
     assert.equal(f.container.querySelector('input[type="color"]'), null);
@@ -237,12 +238,12 @@ test('partial and invalid Hex drafts never replace the selected color and blur r
   const f = await controlled('#2868b4');
   try {
     await openCustom(f.container);
-    const hex = f.container.querySelector('.st-color-hex');
+    const hex = inputField(f.container, '.st-color-hex');
     for (const draft of ['#12', '#11223344', 'orange', '#12GG44']) {
       await input(hex, draft);
       assert.equal(hex.getAttribute('aria-invalid'), 'true');
       assert.equal(
-        f.container.querySelector('.st-color-swatch').style.backgroundColor,
+        html(f.container, '.st-color-swatch').style.backgroundColor,
         'rgb(40, 104, 180)',
       );
       assert.equal(f.values.length, 0);
@@ -265,7 +266,7 @@ test('SV square supports pointer selection and bounded dragging without changing
   try {
     await openCustom(f.container);
     const square = f.container.querySelector('.st-color-sv');
-    square.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 });
+    square.getBoundingClientRect = () => new window.DOMRect(0, 0, 100, 100);
     async function pointer(type, x, y) {
       await React.act(async () =>
         square.dispatchEvent(

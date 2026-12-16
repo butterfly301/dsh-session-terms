@@ -1,40 +1,11 @@
-import { matches, dragProps, reorder, termsOfScope } from './interactions.mjs';
+import { SCOPE_LABEL } from './common.mjs';
+import { SCOPES } from '../scopes.mjs';
 
-const PERMISSION_LABEL = {
-  deny: 'permissionDeny',
-  ask: 'permissionAsk',
-  allow: 'permissionAllow',
-};
-const SCOPE_LABEL = { session: 'scopeSession', project: 'scopeProject', global: 'scopeGlobal' };
+import { matches, dragProps, reorder, termsOfScope } from './interactions.mjs';
 
 export function createManager({ React, useTerms, ui, TermEditor }) {
   const { createElement: h, useEffect, useId, useState } = React;
-  const { button, iconButton, permissionIcon, Modal, Status, errorText } = ui;
-
-  function PermissionSwitch({ data, store, busy, t }) {
-    return h(
-      'div',
-      { className: 'st-perm-row', role: 'group', 'aria-label': t('permissionBadge') },
-      h('span', { className: 'st-perm-caption' }, t('permissionBadge')),
-      ['deny', 'ask', 'allow'].map((level) =>
-        button(
-          h(
-            'span',
-            { className: 'st-perm-inner' },
-            permissionIcon(level, 15),
-            t(PERMISSION_LABEL[level]),
-          ),
-          () => void store.mutate('setPermission', { permission: level }),
-          {
-            key: level,
-            className: `st-btn st-perm-choice${data?.permission === level ? ' st-perm-active' : ''}`,
-            disabled: busy || !data,
-            'aria-pressed': data?.permission === level,
-          },
-        ),
-      ),
-    );
-  }
+  const { button, iconButton, PermissionSwitch, Modal, Status, errorText } = ui;
 
   return function Manager({ sessionId, onClose, t }) {
     const [state, store] = useTerms(sessionId);
@@ -61,9 +32,9 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
     // The mixed view groups by layer, the way the dock's expanded bar does.
     const groups = scoped
       ? []
-      : ['session', 'project', 'global']
-          .map((scope) => [scope, visible.filter((term) => term.scope === scope)])
-          .filter(([, list]) => list.length > 0);
+      : SCOPES.map((scope) => [scope, visible.filter((term) => term.scope === scope)]).filter(
+          ([, list]) => list.length > 0,
+        );
     const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
 
     function parentAvailable() {
@@ -287,7 +258,12 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       h(
         Modal,
         { title: t('manageTitle'), wide: true, inert: nestedOpen, onClose: close, t },
-        h(PermissionSwitch, { data, store, busy, t }),
+        h(PermissionSwitch, {
+          permission: data?.permission,
+          disabled: busy || !data,
+          t,
+          onChange: (permission) => store.mutate('setPermission', { permission }),
+        }),
         h(
           'div',
           { className: 'st-tabs', role: 'tablist' },

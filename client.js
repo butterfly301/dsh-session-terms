@@ -7,126 +7,50 @@
     return typeof value === "string" && value.length === TERM_COLOR_LENGTH && TERM_COLOR_PATTERN.test(value);
   }
 
-  // src/client/state.mjs
+  // src/scopes.mjs
   var SCOPES = ["session", "project", "global"];
-  var PERMISSIONS = ["deny", "ask", "allow"];
-  function validTerms(terms) {
-    if (!Array.isArray(terms)) return false;
-    const ids = /* @__PURE__ */ new Set();
-    const names = /* @__PURE__ */ new Set();
-    return terms.every((term) => {
-      if (!term || typeof term.id !== "string" || !term.id || typeof term.name !== "string" || !term.name.trim() || term.name !== term.name.trim() || typeof term.note !== "string" || term.color != null && !isTermColor(term.color) || !Number.isSafeInteger(term.version) || term.version < 1 || !Number.isSafeInteger(term.order) || term.order < 0 || ids.has(term.id) || names.has(term.name))
-        return false;
-      ids.add(term.id);
-      names.add(term.name);
-      return true;
-    });
-  }
+
+  // src/snapshot.mjs
+  var PERMISSION_LEVELS = ["deny", "ask", "allow"];
+  var validIndex = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
   function validData(data) {
-    if (!data || !Number.isSafeInteger(data.revision) || data.revision < 0) return false;
-    if (!data.session) {
-      return typeof data.expanded === "boolean" && validTerms(data.terms);
-    }
-    if (typeof data.expanded !== "boolean" || !PERMISSIONS.includes(data.permission) || !Number.isSafeInteger(data.session?.revision) || !Number.isSafeInteger(data.global?.revision) || !(data.project === null || data.project === void 0 || Number.isSafeInteger(data.project.revision)))
-      return false;
-    if (data.all !== void 0) {
-      return Array.isArray(data.all) && data.all.every((term) => SCOPES.includes(term.scope) && Number.isSafeInteger(term.order)) && (data.groups === void 0 || Array.isArray(data.groups.session) && Array.isArray(data.groups.project) && Array.isArray(data.groups.global) && validTerms(data.groups.session) && validTerms(data.groups.project) && validTerms(data.groups.global));
-    }
-    return validTerms(data.terms) && validTerms(data.session.terms) && validTerms(data.global.terms) && (data.project === null || data.project === void 0 || validTerms(data.project.terms)) && Array.isArray(data.effective) && Array.isArray(data.all);
+    return validIndex(data?.revision) && typeof data.expanded === "boolean" && PERMISSION_LEVELS.includes(data.permission) && validIndex(data.session?.revision) && validIndex(data.global?.revision) && (data.project === null ? data.projectId === null : typeof data.projectId === "string" && validIndex(data.project?.revision)) && Array.isArray(data.all) && data.all.every(
+      /** @param {Entry} term */
+      (term) => SCOPES.includes(term?.scope) && (term.shadowedBy === null || SCOPES.includes(term.shadowedBy)) && typeof term.id === "string" && term.id && typeof term.name === "string" && term.name && term.name === term.name.trim() && typeof term.note === "string" && (term.color == null || isTermColor(term.color)) && validIndex(term.order) && validIndex(term.version) && term.version > 0
+    );
   }
-  var sorted = (terms) => [...terms ?? []].sort((a, b) => a.order - b.order).map((term) => ({ ...term }));
-  var bare = (term) => {
-    const { scope, shadowedBy, ...rest } = term;
-    return { ...rest };
-  };
   function normalized(state) {
-    if (!state.session) {
-      const terms = sorted(state.terms);
-      const effective2 = terms.map((term) => ({ ...term, scope: "session", shadowedBy: null }));
-      return {
-        ...state,
-        terms,
-        session: { revision: state.revision, terms },
-        project: null,
-        global: { revision: 0, terms: [] },
-        effective: effective2,
-        groups: { session: effective2, project: [], global: [] },
-        all: effective2,
-        permission: state.permission ?? "deny",
-        projectId: null,
-        pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
-      };
+    const effective = state.all.filter((term) => !term.shadowedBy);
+    const groups = Object.fromEntries(
+      SCOPES.map((scope) => [scope, effective.filter((term) => term.scope === scope)])
+    );
+    function layer(scope, record) {
+      const terms = state.all.filter((term) => term.scope === scope).map(({ scope: scope2, shadowedBy, ...term }) => term);
+      return { revision: record.revision, terms };
     }
-    const all = Array.isArray(state.all) ? state.all.map((term) => ({ ...term })) : [];
-    const groups = state.groups ? {
-      session: (state.groups.session ?? []).map((term) => ({ ...term })),
-      project: (state.groups.project ?? []).map((term) => ({ ...term })),
-      global: (state.groups.global ?? []).map((term) => ({ ...term }))
-    } : {
-      session: all.filter((term) => term.scope === "session").map((term) => ({ ...term })),
-      project: all.filter((term) => term.scope === "project" && term.shadowedBy === null).map((term) => ({ ...term })),
-      global: all.filter((term) => term.scope === "global" && term.shadowedBy === null).map((term) => ({ ...term }))
-    };
-    const effective = Array.isArray(state.effective) ? state.effective.map((term) => ({ ...term })) : all.filter((term) => !term.shadowedBy).map((term) => ({ ...term }));
-    const layer = (scope, record) => {
-      if (Array.isArray(record?.terms))
-        return { revision: record.revision, terms: sorted(record.terms) };
-      return {
-        revision: record?.revision ?? 0,
-        terms: sorted(all.filter((term) => term.scope === scope)).map(bare)
-      };
-    };
     return {
       ...state,
-      session: layer("session", state.session),
-      project: state.project ? layer("project", state.project) : null,
-      global: layer("global", state.global),
-      terms: Array.isArray(state.terms) ? sorted(state.terms) : sorted(effective).map(bare),
       effective,
       groups,
-      all,
-      pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : []
+      session: layer("session", state.session),
+      project: state.project && layer("project", state.project),
+      global: layer("global", state.global)
     };
   }
+
+  // src/client/state.mjs
   function acceptableRevision(previous, next) {
     if (!previous) return true;
-    if ((previous.projectId ?? null) !== (next.projectId ?? null)) return true;
+    if (previous.projectId !== next.projectId) return true;
     return next.revision >= previous.revision;
   }
-  var errorOf = (result) => result?.ok === false ? {
-    ...typeof result.error === "object" && result.error ? result.error : {},
-    code: result.code ?? result.error?.code ?? "failed"
-  } : { code: "invalid" };
+  var errorOf = (result) => ({ code: result?.ok === false ? result.code : "invalid" });
   var internals = /* @__PURE__ */ new WeakMap();
-  function revisionOf(data, scope) {
-    if (scope === "global") return data.global?.revision ?? 0;
-    if (scope === "project") return data.project?.revision ?? 0;
-    return data.session?.revision ?? data.revision;
-  }
-  function libraryOf(data, scope) {
-    if (scope === "global") return data.global;
-    if (scope === "project") return data.project;
-    return data.session ?? { revision: data.revision, terms: data.terms };
-  }
   function withoutTerm(data, scope, id) {
-    if (!data?.session) {
-      return { ...data, terms: (data?.terms ?? []).filter((term) => term.id !== id) };
-    }
-    const drop = (terms) => (terms ?? []).filter((term) => term.id !== id);
-    return {
+    return normalized({
       ...data,
-      terms: drop(data.terms),
-      effective: drop(data.effective),
-      all: drop(data.all),
-      groups: {
-        session: drop(data.groups?.session),
-        project: drop(data.groups?.project),
-        global: drop(data.groups?.global)
-      },
-      session: scope === "session" ? { ...data.session, terms: drop(data.session.terms) } : data.session,
-      project: scope === "project" && data.project ? { ...data.project, terms: drop(data.project.terms) } : data.project,
-      global: scope === "global" ? { ...data.global, terms: drop(data.global.terms) } : data.global
-    };
+      all: data.all.filter((term) => term.scope !== scope || term.id !== id)
+    });
   }
   function makeStore(sessionId, request, options, lifecycle) {
     const schedule = options.setTimeout ?? globalThis.setTimeout;
@@ -153,9 +77,17 @@
     const listeners = /* @__PURE__ */ new Set();
     const publish = (patch) => {
       if (!alive) return;
+      if (patch.data && snapshot.undo?.scope === "project" && patch.data.projectId !== snapshot.data.projectId) {
+        cancel(undoTimer);
+        undoTimer = void 0;
+        patch.undo = null;
+      }
       snapshot = { ...snapshot, ...patch };
       for (const listener of listeners) listener();
     };
+    function accepts(result, previous) {
+      return result?.ok === true && validData(result.state) && acceptableRevision(previous, result.state);
+    }
     const call = async (action, payload) => {
       try {
         return await request(sessionId, action, payload);
@@ -180,7 +112,7 @@
         try {
           const result = await call("get", {});
           if (!alive) return false;
-          if (result?.ok === true && validData(result.state) && acceptableRevision(snapshot.data, result.state)) {
+          if (accepts(result, snapshot.data)) {
             resetProbe();
             publish({ data: normalized(result.state), ...preserveError ? {} : { error: null } });
             return true;
@@ -238,7 +170,7 @@
               nextProbeAt = Date.now() + PROBE_BASE;
               return false;
             }
-            if (result.revision !== snapshot.data.revision) {
+            if (result.projectId !== snapshot.data.projectId || result.revision !== snapshot.data.revision) {
               resetProbe();
               return await load(false, true, true);
             }
@@ -257,22 +189,37 @@
         if (!alive || writing || pendingLoad || !snapshot.data) return false;
         const previous = snapshot.data;
         const scope = payload.scope ?? "session";
-        const expectedRevision = revisionOf(previous, scope);
+        if (action === "restore" && scope === "project" && payload.projectId !== previous.projectId)
+          return false;
+        const library = previous[scope];
+        if (!library) return false;
+        const expectedRevision = library.revision;
         writing = true;
-        const optimistic = action === "delete" && libraryOf(previous, scope) ? { data: withoutTerm(previous, scope, payload.id) } : {};
+        const optimistic = action === "delete" ? { data: withoutTerm(previous, scope, payload.id) } : {};
         publish({ busy: true, error: null, ...optimistic });
         lifecycle();
         try {
-          const result = await call(action, { ...payload, scope, expectedRevision });
+          const result = await call(action, {
+            ...payload,
+            scope,
+            expectedRevision,
+            ...scope === "project" || payload.targetScope === "project" || action === "setPermission" ? { expectedProjectId: previous.projectId } : {}
+          });
           if (!alive) return false;
-          if (result?.ok === true && validData(result.state) && acceptableRevision(previous, result.state)) {
+          if (accepts(result, previous)) {
             publish({ data: normalized(result.state), error: null });
             if (action === "delete") {
-              const library = libraryOf(previous, scope);
-              const index = library?.terms.findIndex((term) => term.id === payload.id) ?? -1;
+              const index = library.terms.findIndex((term) => term.id === payload.id);
               if (index >= 0) {
                 cancel(undoTimer);
-                publish({ undo: { scope, term: library.terms[index], index } });
+                publish({
+                  undo: {
+                    scope,
+                    term: library.terms[index],
+                    index,
+                    ...scope === "project" ? { projectId: previous.projectId } : {}
+                  }
+                });
                 undoTimer = schedule(() => {
                   undoTimer = void 0;
                   publish({ undo: null });
@@ -301,10 +248,13 @@
         if (!alive) return false;
         const result = await call("resolveApproval", payload);
         if (!alive) return false;
-        if (result?.ok === true && validData(result.state))
-          publish({ data: normalized(result.state) });
-        else publish({ error: errorOf(result) });
-        return result?.ok === true;
+        if (accepts(result, snapshot.data)) publish({ data: normalized(result.state) });
+        else {
+          publish({ error: errorOf(result) });
+          await load(false, true, true);
+          return false;
+        }
+        return true;
       },
       openEditor: (editorRequest) => publish({ editorRequest, error: null }),
       closeEditor: () => publish({ editorRequest: null }),
@@ -453,6 +403,16 @@
   }
 
   // src/client/common.mjs
+  var PERMISSION_LABEL = {
+    deny: "permissionDeny",
+    ask: "permissionAsk",
+    allow: "permissionAllow"
+  };
+  var SCOPE_LABEL = {
+    session: "scopeSession",
+    project: "scopeProject",
+    global: "scopeGlobal"
+  };
   var ICON_PATHS = {
     close: "M4 4l8 8M12 4l-8 8",
     add: "M8 3v10M3 8h10",
@@ -637,7 +597,40 @@
         })
       );
     }
-    return { button, iconButton, permissionIcon, checkIcon, Modal, Status, errorText };
+    function PermissionSwitch({ permission, onChange, disabled, t }) {
+      return h(
+        "div",
+        { className: "st-perm-row", role: "group", "aria-label": t("permissionBadge") },
+        h("span", { className: "st-perm-caption" }, t("permissionBadge")),
+        PERMISSION_LEVELS.map(
+          (level) => button(
+            h(
+              "span",
+              { className: "st-perm-inner" },
+              permissionIcon(level, 15),
+              t(PERMISSION_LABEL[level])
+            ),
+            () => void onChange(level),
+            {
+              key: level,
+              className: `st-btn st-perm-choice${permission === level ? " st-perm-active" : ""}`,
+              disabled,
+              "aria-pressed": permission === level
+            }
+          )
+        )
+      );
+    }
+    return {
+      button,
+      iconButton,
+      PermissionSwitch,
+      permissionIcon,
+      checkIcon,
+      Modal,
+      Status,
+      errorText
+    };
   }
 
   // src/client/color-values.mjs
@@ -1143,10 +1136,7 @@
 ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }
   function termsOfScope(data, scope) {
-    if (!data) return [];
-    if (scope === "global") return data.global.terms;
-    if (scope === "project") return data.project?.terms ?? [];
-    return data.session.terms;
+    return data?.[scope]?.terms ?? [];
   }
   function reorder(store, scope, sourceId, targetId) {
     const data = store.getSnapshot().data;
@@ -1158,7 +1148,6 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     if (from < 0 || to < 0) return;
     ids.splice(from, 1);
     ids.splice(to, 0, sourceId);
-    if (scope === "project" && !data.project) return;
     void store.mutate("reorder", { scope, ids });
   }
   function dragProps(term, scope, store, disabled) {
@@ -1224,12 +1213,12 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     }
     const name = text.trim();
     const data = store.getSnapshot().data;
-    const sessionTerms = data?.session?.terms ?? data?.terms ?? [];
+    const sessionTerms = termsOfScope(data, "session");
     const existing = sessionTerms.find((term) => term.name === name);
     if (existing) {
       store.openEditor({ term: existing });
     } else {
-      const lower = data?.all?.find(
+      const lower = data?.all.find(
         (term) => term.scope !== "session" && term.name === name && !term.shadowedBy
       );
       store.openEditor({
@@ -1468,39 +1457,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }
 
   // src/client/manager.mjs
-  var PERMISSION_LABEL = {
-    deny: "permissionDeny",
-    ask: "permissionAsk",
-    allow: "permissionAllow"
-  };
-  var SCOPE_LABEL = { session: "scopeSession", project: "scopeProject", global: "scopeGlobal" };
   function createManager({ React, useTerms, ui, TermEditor }) {
     const { createElement: h, useEffect, useId, useState } = React;
-    const { button, iconButton, permissionIcon, Modal, Status, errorText } = ui;
-    function PermissionSwitch({ data, store, busy, t }) {
-      return h(
-        "div",
-        { className: "st-perm-row", role: "group", "aria-label": t("permissionBadge") },
-        h("span", { className: "st-perm-caption" }, t("permissionBadge")),
-        ["deny", "ask", "allow"].map(
-          (level) => button(
-            h(
-              "span",
-              { className: "st-perm-inner" },
-              permissionIcon(level, 15),
-              t(PERMISSION_LABEL[level])
-            ),
-            () => void store.mutate("setPermission", { permission: level }),
-            {
-              key: level,
-              className: `st-btn st-perm-choice${data?.permission === level ? " st-perm-active" : ""}`,
-              disabled: busy || !data,
-              "aria-pressed": data?.permission === level
-            }
-          )
-        )
-      );
-    }
+    const { button, iconButton, PermissionSwitch, Modal, Status, errorText } = ui;
     return function Manager({ sessionId, onClose, t }) {
       const [state, store] = useTerms(sessionId);
       useEffect(() => {
@@ -1522,7 +1481,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const allTerms = data?.all ?? [];
       const terms = scoped ? allTerms.filter((term) => term.scope === activeTab) : allTerms;
       const visible = terms.filter((term) => matches(term, query));
-      const groups = scoped ? [] : ["session", "project", "global"].map((scope) => [scope, visible.filter((term) => term.scope === scope)]).filter(([, list]) => list.length > 0);
+      const groups = scoped ? [] : SCOPES.map((scope) => [scope, visible.filter((term) => term.scope === scope)]).filter(
+        ([, list]) => list.length > 0
+      );
       const allVisibleSelected = visible.length > 0 && visible.every((term) => selected.has(term.id));
       function parentAvailable() {
         const snapshot = store.getSnapshot();
@@ -1702,7 +1663,12 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         h(
           Modal,
           { title: t("manageTitle"), wide: true, inert: nestedOpen, onClose: close, t },
-          h(PermissionSwitch, { data, store, busy, t }),
+          h(PermissionSwitch, {
+            permission: data?.permission,
+            disabled: busy || !data,
+            t,
+            onChange: (permission) => store.mutate("setPermission", { permission })
+          }),
           h(
             "div",
             { className: "st-tabs", role: "tablist" },
@@ -2010,7 +1976,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     const schedule = options.setTimeout ?? view?.setTimeout.bind(view);
     const cancel = options.clearTimeout ?? view?.clearTimeout.bind(view);
     const supported = Boolean(root && registry && HighlightType && Observer);
-    if (!supported) return { supported: false, setTerms() {
+    if (!supported) return { supported: false, setTerms(_terms) {
     }, refresh() {
     }, dispose() {
     } };
@@ -2318,12 +2284,6 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }
 
   // src/client/dock.mjs
-  var SCOPE_LABEL2 = { session: "scopeSession", project: "scopeProject", global: "scopeGlobal" };
-  var PERMISSION_LABEL2 = {
-    deny: "permissionDeny",
-    ask: "permissionAsk",
-    allow: "permissionAllow"
-  };
   function createDock({ React, useTerms, ui, TermEditor, Manager, focusInput }) {
     const h = React.createElement;
     const { useEffect, useId, useRef, useState } = React;
@@ -2442,14 +2402,14 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             "span",
             { className: "st-perm-inner" },
             permissionIcon(current, 15),
-            h("span", { className: "st-perm-text" }, t(PERMISSION_LABEL2[current]))
+            h("span", { className: "st-perm-text" }, t(PERMISSION_LABEL[current]))
           ),
           () => setOpen((value) => !value),
           {
             className: "st-btn st-perm-btn",
             disabled: busy || !data,
             title: t("permissionHint"),
-            "aria-label": `${t("permissionBadge")}: ${t(PERMISSION_LABEL2[current])}`,
+            "aria-label": `${t("permissionBadge")}: ${t(PERMISSION_LABEL[current])}`,
             "aria-expanded": open,
             "aria-haspopup": "menu"
           }
@@ -2457,7 +2417,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         open ? h(
           "div",
           { className: "st-perm-menu", role: "menu" },
-          ["deny", "ask", "allow"].map(
+          PERMISSION_LEVELS.map(
             (level) => h(
               "button",
               {
@@ -2469,7 +2429,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 onClick: () => choose(level)
               },
               permissionIcon(level, 15),
-              h("span", { className: "st-perm-option-label" }, t(PERMISSION_LABEL2[level])),
+              h("span", { className: "st-perm-option-label" }, t(PERMISSION_LABEL[level])),
               current === level ? checkIcon() : null
             )
           )
@@ -2482,7 +2442,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       return h(
         "div",
         { className: "st-group", "data-scope": scope },
-        h("span", { className: "st-group-label" }, t(SCOPE_LABEL2[scope])),
+        h("span", { className: "st-group-label" }, t(SCOPE_LABEL[scope])),
         h(
           "div",
           { className: "st-grid" },
@@ -2547,7 +2507,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         onContext: setContextTerm,
         t
       });
-      const collapsedChips = data ? (data.effective ?? []).map((term) => chipFor(term, term.scope)) : null;
+      const collapsedChips = data ? data.effective.map((term) => chipFor(term, term.scope)) : null;
       const undo = () => button(t("undo"), () => void store.mutate("restore", state.undo), { disabled: busy });
       const retry = () => button(t("retry"), () => void store.load(), { disabled: busy });
       const collapsedContents = data ? collapsedChips : state.error ? h(
@@ -2555,10 +2515,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         { className: "st-status st-error", role: "alert", title: errorText(state.error, t) },
         errorText(state.error, t)
       ) : h("span", { className: "st-status", role: "status" }, t("loading"));
-      const groups = data?.groups ?? { session: [], project: [], global: [] };
-      const hasMatches = ["session", "project", "global"].some(
-        (scope) => (groups[scope] ?? []).some((term) => matches(term, query))
-      );
+      const hasMatches = data?.effective.some((term) => matches(term, query));
       return h(
         React.Fragment,
         null,
@@ -2633,11 +2590,11 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             h(
               "div",
               { className: "st-groups" },
-              ["session", "project", "global"].map(
+              SCOPES.map(
                 (scope) => h(Group, {
                   key: scope,
                   scope,
-                  terms: groups[scope] ?? [],
+                  terms: data.groups[scope],
                   query,
                   chipFor,
                   t
@@ -2725,14 +2682,9 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   }
 
   // src/client/sidebar.mjs
-  var PERMISSION_LABEL3 = {
-    deny: "permissionDeny",
-    ask: "permissionAsk",
-    allow: "permissionAllow"
-  };
   function createSidebar({ React, ui }) {
     const { createElement: h, useEffect, useRef, useState } = React;
-    const { button, iconButton, permissionIcon, Modal, errorText } = ui;
+    const { button, iconButton, PermissionSwitch, Modal, errorText } = ui;
     const ColorField = createColorField(React);
     function Editor({
       scope,
@@ -2874,7 +2826,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const [workspaces, setWorkspaces] = useState([]);
       const [selected, setSelected] = useState("global");
       const [data, setData] = useState(null);
-      const [revision, setRevision] = useState(0);
+      const latestRead = useRef(0);
       const [loading, setLoading] = useState(true);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState(null);
@@ -2883,24 +2835,29 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       const [pendingDelete, setPendingDelete] = useState(null);
       const scope = selected === "global" ? "global" : "project";
       const projectId = selected === "global" ? void 0 : selected;
-      const terms = selected === "global" ? data?.global?.terms ?? [] : data?.project?.terms ?? [];
-      const permission = selected === "global" ? null : data?.permission ?? "deny";
+      const terms = data?.terms ?? [];
+      const revision = data?.revision;
+      const permission = data?.permission;
       const visible = terms.filter((term) => matches(term, query));
       async function loadList() {
         const result = await request(sessionId, "listWorkspaces", {});
-        if (result?.ok) setWorkspaces(Array.isArray(result.workspaces) ? result.workspaces : []);
+        if (result?.ok) setWorkspaces(result.workspaces);
       }
       async function loadSelected({ silent = false } = {}) {
-        if (!silent) setLoading(true);
-        const result = selected === "global" ? await request(sessionId, "get", {}) : await request(sessionId, "getWorkspace", { projectId });
-        if (!silent) setLoading(false);
-        if (result?.ok) {
-          setData(selected === "global" ? normalized(result.state) : result.state);
-          setRevision(
-            selected === "global" ? result.state?.global?.revision ?? 0 : result.state?.project?.revision ?? 0
-          );
+        const read = ++latestRead.current;
+        if (!silent) {
+          setLoading(true);
+          setData(null);
           setError(null);
-        } else if (!silent) setError({ code: result?.code ?? "failed" });
+        }
+        const result = selected === "global" ? await request(sessionId, "get", {}) : await request(sessionId, "getWorkspace", { projectId });
+        if (read !== latestRead.current) return;
+        setLoading(false);
+        if (result.ok) {
+          const state = selected === "global" ? normalized(result.state) : result.state;
+          setData({ ...state[scope], permission: state.permission });
+          setError(null);
+        } else if (!silent) setError({ code: result.code });
       }
       useEffect(() => {
         void loadList();
@@ -2925,12 +2882,11 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         };
       }, [selected, sessionId, busy, editor]);
       async function refreshAll() {
-        await loadList();
-        await loadSelected({ silent: true });
+        await Promise.all([loadList(), loadSelected({ silent: true })]);
         onChanged?.();
       }
-      async function persist(action, payload, options = {}) {
-        if (busy) return false;
+      async function persist(action, payload) {
+        if (busy || !data) return false;
         setBusy(true);
         const result = await request(sessionId, action, {
           scope,
@@ -2945,16 +2901,6 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         }
         setError({ code: result?.code ?? "failed" });
         return false;
-      }
-      async function setPermission(level) {
-        if (busy || selected === "global") return;
-        setBusy(true);
-        const result = await request(sessionId, "setPermission", { projectId, permission: level });
-        setBusy(false);
-        if (result?.ok) {
-          await loadSelected({ silent: true });
-          onChanged?.();
-        } else setError({ code: result?.code ?? "failed" });
       }
       async function confirmDelete() {
         if (!pendingDelete) return;
@@ -2986,6 +2932,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             {
               type: "button",
               className: `st-sidebar-item${selected === "global" ? " st-sidebar-active" : ""}`,
+              disabled: busy,
               onClick: () => setSelected("global")
             },
             t("sidebarGlobal")
@@ -2998,6 +2945,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 key: workspace.projectId,
                 type: "button",
                 className: `st-sidebar-item${selected === workspace.projectId ? " st-sidebar-active" : ""}`,
+                disabled: busy,
                 onClick: () => setSelected(workspace.projectId)
               },
               h(
@@ -3034,35 +2982,21 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                 placeholder: t("search"),
                 onChange: (event) => setQuery(event.target.value)
               }),
-              iconButton("add", t("add"), () => setEditor({}), { disabled: busy || loading }),
+              iconButton("add", t("add"), () => setEditor({}), {
+                disabled: busy || loading || !data
+              }),
               button(t("clear"), () => setPendingDelete("clear"), {
                 className: "st-btn st-danger",
                 disabled: busy || !terms.length
               })
             )
           ),
-          selected === "global" ? null : h(
-            "div",
-            { className: "st-perm-row", role: "group", "aria-label": t("permissionBadge") },
-            h("span", { className: "st-perm-caption" }, t("permissionBadge")),
-            ["deny", "ask", "allow"].map(
-              (level) => button(
-                h(
-                  "span",
-                  { className: "st-perm-inner" },
-                  permissionIcon(level, 15),
-                  t(PERMISSION_LABEL3[level])
-                ),
-                () => void setPermission(level),
-                {
-                  key: level,
-                  className: `st-btn st-perm-choice${permission === level ? " st-perm-active" : ""}`,
-                  disabled: busy || loading,
-                  "aria-pressed": permission === level
-                }
-              )
-            )
-          ),
+          selected !== "global" && h(PermissionSwitch, {
+            permission,
+            disabled: busy || loading || !data,
+            onChange: (permission2) => persist("setPermission", { permission: permission2 }),
+            t
+          }),
           error ? h("p", { className: "st-error", role: "alert" }, errorText(error, t)) : null,
           loading ? h("p", { className: "st-muted" }, t("loading")) : null,
           h(
@@ -3337,15 +3271,6 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         });
         const Sidebar = createSidebar({ React, ui });
         let translate = localize;
-        function currentSessionId() {
-          try {
-            const snapshot = ctx.sessions.list.getSnapshot();
-            for (const id of snapshot.ids ?? []) if (ctx.sessions.binding(id)) return id;
-            return (snapshot.ids ?? [])[0];
-          } catch {
-            return void 0;
-          }
-        }
         function SidebarPage(props) {
           const t = props?.t ?? translate;
           const list = React.useSyncExternalStore(
@@ -3353,7 +3278,8 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
             ctx.sessions.list.getSnapshot,
             ctx.sessions.list.getSnapshot
           );
-          const sessionId = currentSessionId();
+          const ids = list.ids;
+          const sessionId = ids.find((id) => ctx.sessions.binding(id)) ?? ids[0];
           return h(Sidebar, {
             sessionId,
             request,

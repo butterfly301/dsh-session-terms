@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, copyFile, rm, access } from 'node:fs/promises';
+import { readdir, mkdtemp, mkdir, writeFile, copyFile, rm, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { registerHooks } from 'node:module';
 import { readLocales, translate } from '../src/i18n.mjs';
-import { TermsError, changeState, emptyState, createTermsRepository } from '../src/terms.mjs';
+import { TermsError, changeState, emptyState } from '../src/terms.mjs';
 
 async function withFixture(run) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-host-i18n-'));
@@ -88,7 +88,7 @@ test('missing config defaults to English and invalid resources fail explicitly',
 });
 
 test('TermsError accepts only a code and every existing domain failure keeps its code', async () => {
-  const sample = new TermsError('invalid-name', 'private underlying detail');
+  const sample = Reflect.construct(TermsError, ['invalid-name', 'private underlying detail']);
   assert.equal(sample.message, 'invalid-name');
   assert.equal(sample.code, 'invalid-name');
   const created = changeState(emptyState(), 'create', { name: 'one' });
@@ -112,12 +112,6 @@ test('TermsError accepts only a code and every existing domain failure keeps its
       (error) => error instanceof TermsError && error.code === code && error.message === code,
     );
   }
-  const repository = createTermsRepository({ get() {} });
-  assert.throws(() => repository.get(''), { message: 'invalid-session', code: 'invalid-session' });
-  await assert.rejects(repository.call('', 'get'), {
-    message: 'invalid-session',
-    code: 'invalid-session',
-  });
 });
 
 // Minimal dependency doubles keep these protocol tests runnable with plain Node.
@@ -161,17 +155,9 @@ async function openHost(root, defaultLocale, openings = new Map()) {
   await mkdir(join(root, 'src'));
   await mkdir(join(root, 'locale'));
   await copyFile(new URL('../index.js', import.meta.url), join(root, 'index.mjs'));
-  for (const name of [
-    'terms.mjs',
-    'identity.mjs',
-    'color.mjs',
-    'matching.mjs',
-    'i18n.mjs',
-    'scopes.mjs',
-    'repository.mjs',
-    'approval.mjs',
-  ])
-    await copyFile(new URL(`../src/${name}`, import.meta.url), join(root, 'src', name));
+  for (const name of await readdir(new URL('../src/', import.meta.url)))
+    if (name.endsWith('.mjs'))
+      await copyFile(new URL(`../src/${name}`, import.meta.url), join(root, 'src', name));
   await json(join(root, 'locale'), 'config', { defaultLocale });
   for (const language of ['en', 'fr', 'es'])
     await json(join(root, 'locale'), language, dictionary(language));
@@ -185,7 +171,10 @@ async function openHost(root, defaultLocale, openings = new Map()) {
   };
   const hook = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL === hostURL && Object.hasOwn(doubles, specifier))
+      if (
+        context.parentURL?.startsWith(new URL('.', hostURL).href) &&
+        Object.hasOwn(doubles, specifier)
+      )
         return { url: asModule(doubles[specifier]), shortCircuit: true };
       return next(specifier, context);
     },
@@ -231,8 +220,11 @@ async function openHost(root, defaultLocale, openings = new Map()) {
     projects: makeTable(),
     globals: makeTable(),
     settings: makeTable(),
+    moves: makeTable(),
   };
-  let command, section;
+  /** @type {FixtureCommand} */
+  let command;
+  let section;
   const tools = new Map();
   const agent = {
     session: { id: 'session-A' },

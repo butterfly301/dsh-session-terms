@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { TermsError } from '../src/terms.mjs';
+import { wireState } from '../src/snapshot.mjs';
 import { createScopedTermsRepository } from '../src/repository.mjs';
 
 // Isolated in-memory fixture. Run with `node validation/browser-colors.mjs`.
@@ -86,13 +87,14 @@ export async function startColorFixture({ port = 0 } = {}) {
     projects: table(),
     globals: table(),
     settings: table(),
+    moves: table(),
   });
   const context = { sessionKey: sessionId, projectId: null };
   for (const term of seedTerms)
     await repository.call(context, 'create', { scope: 'session', ...term });
   let script;
   const server = createServer(async (request, response) => {
-    const origin = `http://127.0.0.1:${server.address().port}`;
+    const origin = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`;
     if (request.headers.host !== new URL(origin).host) {
       json(response, 403, { ok: false, code: 'invalid-host' });
       return;
@@ -115,7 +117,9 @@ export async function startColorFixture({ port = 0 } = {}) {
         const command = await readCommand(request);
         if (command.sessionId !== sessionId) throw new TermsError('invalid-session');
         const result = await repository.call(context, command.action, command.payload);
-        const state = result.state ? { ...result.state, pendingApprovals: [] } : undefined;
+        const state = result.state
+          ? { ...wireState(result.state), pendingApprovals: [] }
+          : undefined;
         json(response, 200, state ? { ...result, state } : result);
       } else if (request.method === 'GET' && request.url === '/fixture.js') {
         script ??= build({
@@ -152,9 +156,9 @@ export async function startColorFixture({ port = 0 } = {}) {
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', resolve);
+    server.listen(port, '127.0.0.1', () => resolve(undefined));
   });
-  const url = `http://127.0.0.1:${server.address().port}/`;
+  const url = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}/`;
   return {
     url,
     endpoint: new URL(commandPath, url).href,

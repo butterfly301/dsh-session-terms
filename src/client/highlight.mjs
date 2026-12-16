@@ -124,6 +124,7 @@ function textGroups(source) {
   return groups;
 }
 
+/** @param {Pick<import("../scopes.mjs").Term,"name"|"id"|"color">[]} terms */
 export function rangesForTerms(source, terms) {
   const colored = [];
   for (const group of textGroups(source)) {
@@ -151,7 +152,7 @@ export function createTermHighlighter(root, options = {}) {
   const schedule = options.setTimeout ?? view?.setTimeout.bind(view);
   const cancel = options.clearTimeout ?? view?.clearTimeout.bind(view);
   const supported = Boolean(root && registry && HighlightType && Observer);
-  if (!supported) return { supported: false, setTerms() {}, refresh() {}, dispose() {} };
+  if (!supported) return { supported: false, setTerms(_terms) {}, refresh() {}, dispose() {} };
 
   const prefix = `session-terms-${++nextLayer}-`;
   const style = doc.createElement('style');

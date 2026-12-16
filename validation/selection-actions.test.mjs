@@ -21,7 +21,7 @@ function fixture(text, accepted = true, terms = []) {
     },
   };
   const store = {
-    getSnapshot: () => ({ data: { terms } }),
+    getSnapshot: () => ({ data: { session: { terms }, all: [] } }),
     openEditor(request) {
       editorRequest = request;
       calls.push(['editor']);

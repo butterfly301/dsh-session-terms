@@ -1,3 +1,5 @@
+import { html } from './dom.mjs';
+import { sessionWire } from './session-wire.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { React, mount, input, click, button, submit } from './dom.mjs';
@@ -12,17 +14,17 @@ async function fixture(color) {
   const calls = [];
   let closed = false;
   const store = createTermsStore('test', async (_session, action, payload) => {
-    if (action === 'get') return { ok: true, state: structuredClone(backend) };
+    if (action === 'get') return { ok: true, state: sessionWire(backend) };
     calls.push({ action, payload });
     try {
       backend = changeState(backend, action, payload);
-      return { ok: true, state: structuredClone(backend) };
+      return { ok: true, state: sessionWire(backend) };
     } catch (error) {
       return { ok: false, code: error.code };
     }
   });
   await store.load();
-  const entry = store.getSnapshot().data.terms[0];
+  const entry = store.getSnapshot().data.session.terms[0];
   const useTerms = () => [React.useSyncExternalStore(store.subscribe, store.getSnapshot), store];
   const ui = createUiPrimitives(React, ['conflict', 'missing-term']);
   const Editor = createTermEditor({ React, useTerms, ui });
@@ -90,7 +92,7 @@ test('color selection previews and saves the chosen value with the edit baseline
     assert.equal(button(f.container, 'defaultColor').getAttribute('aria-pressed'), 'true');
     await chooseColor(f.container, '#2868b4');
     assert.equal(button(f.container, 'defaultColor').getAttribute('aria-pressed'), 'false');
-    assert.equal(f.container.querySelector('.st-color-preview').style.color, 'rgb(40, 104, 180)');
+    assert.equal(html(f.container, '.st-color-preview').style.color, 'rgb(40, 104, 180)');
     await submit(f.container.querySelector('form'));
     assert.equal(f.calls[0].payload.color, '#2868b4');
     assert.equal(f.calls[0].payload.expectedVersion, 1);
@@ -103,12 +105,9 @@ test('color selection previews and saves the chosen value with the edit baseline
 test('default color resets an existing selection and reload refreshes the color baseline', async () => {
   const f = await fixture('#2868b4');
   try {
-    assert.equal(
-      f.container.querySelector('.st-color-swatch').style.backgroundColor,
-      'rgb(40, 104, 180)',
-    );
+    assert.equal(html(f.container, '.st-color-swatch').style.backgroundColor, 'rgb(40, 104, 180)');
     await click(button(f.container, 'defaultColor'));
-    assert.equal(f.container.querySelector('.st-color-preview').style.color, '');
+    assert.equal(html(f.container, '.st-color-preview').style.color, '');
     await submit(f.container.querySelector('form'));
     assert.equal(f.backend().terms[0].color, null);
   } finally {
@@ -120,15 +119,9 @@ test('default color resets an existing selection and reload refreshes the color 
     g.updateElsewhere('Alpha', 'original', '#ab2378');
     await g.refresh();
     assert.equal(button(g.container, 'save').disabled, true);
-    assert.equal(
-      g.container.querySelector('.st-color-swatch').style.backgroundColor,
-      'rgb(180, 83, 9)',
-    );
+    assert.equal(html(g.container, '.st-color-swatch').style.backgroundColor, 'rgb(180, 83, 9)');
     await click(button(g.container, 'reloadLatest'));
-    assert.equal(
-      g.container.querySelector('.st-color-swatch').style.backgroundColor,
-      'rgb(171, 35, 120)',
-    );
+    assert.equal(html(g.container, '.st-color-swatch').style.backgroundColor, 'rgb(171, 35, 120)');
     assert.equal(button(g.container, 'save').disabled, false);
   } finally {
     await g.close();

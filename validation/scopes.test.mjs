@@ -34,6 +34,7 @@ function repositoryFixture() {
     projects: fakeTable(),
     globals: fakeTable(),
     settings: fakeTable(),
+    moves: fakeTable(),
   };
   return { tables, repository: createScopedTermsRepository(tables) };
 }
@@ -133,7 +134,7 @@ test('跨层迁移保留标识并递增版本，目标同名时拒绝且源库�
   const id = created.state.session.terms[0].id;
   await repository.call(context, 'create', { scope: 'global', name: 'Foo' });
   await assert.rejects(
-    repository.call(context, 'move', { fromScope: 'session', toScope: 'global', id }),
+    repository.call(context, 'move', { scope: 'session', targetScope: 'global', id }),
     (error) => error instanceof TermsError && error.code === 'duplicate-name',
   );
   assert.equal(repository.snapshot(context).session.terms.length, 1);
@@ -141,10 +142,10 @@ test('跨层迁移保留标识并递增版本，目标同名时拒绝且源库�
 
   await repository.call(context, 'create', { scope: 'global', name: 'Bar' });
   const moved = await repository.call(context, 'move', {
-    fromScope: 'session',
-    toScope: 'global',
+    scope: 'session',
+    targetScope: 'global',
     id,
-    newName: 'Moved',
+    name: 'Moved',
   });
   assert.equal(moved.moved.scope, 'global');
   assert.equal(repository.snapshot(context).session.terms.length, 0);
@@ -154,11 +155,9 @@ test('跨层迁移保留标识并递增版本，目标同名时拒绝且源库�
   assert.equal(globalTerm.id, id);
   assert.equal(globalTerm.version, 2);
 
-  // A migration may also carry the new name in `name` when the term is located
-  // by id, which is how the editor submits a rename together with a move.
   const renamed = await repository.call(context, 'move', {
-    fromScope: 'global',
-    toScope: 'session',
+    scope: 'global',
+    targetScope: 'session',
     id,
     name: 'Renamed',
   });
@@ -176,13 +175,13 @@ test('相反方向的并发迁移不会死锁且各自生效', async () => {
   const b = await repository.call(context, 'create', { scope: 'global', name: 'B' });
   await Promise.all([
     repository.call(context, 'move', {
-      fromScope: 'session',
-      toScope: 'global',
+      scope: 'session',
+      targetScope: 'global',
       id: a.state.session.terms[0].id,
     }),
     repository.call(context, 'move', {
-      fromScope: 'global',
-      toScope: 'session',
+      scope: 'global',
+      targetScope: 'session',
       id: b.state.global.terms[0].id,
     }),
   ]);
@@ -238,7 +237,11 @@ test('首条消息前创建的会话记录迁移到谱系键且幂等', async ()
   await repository.call(early, 'create', { scope: 'session', name: 'Early' });
   await repository.call(early, 'setPermission', { permission: 'ask' });
   await repository.call(early, 'setExpanded', { expanded: true });
-  assert.equal(await repository.migrateSessionKey('s-1', 'lineage:abc'), true);
+  const migrations = await Promise.all([
+    repository.migrateSessionKey('s-1', 'lineage:abc'),
+    repository.migrateSessionKey('s-1', 'lineage:abc'),
+  ]);
+  assert.deepEqual(migrations, [true, false]);
   const moved = { sessionKey: 'lineage:abc', projectId: null };
   const snapshot = repository.snapshot(moved);
   assert.equal(snapshot.session.terms[0].name, 'Early');
@@ -292,16 +295,18 @@ test('工作区列表无效时拒绝清理而不是误删', async () => {
   );
 });
 
-test('谱系清理删除所有无存活会话的会话库', async () => {
+test('fallback cleanup preserves lineages and live session records', async () => {
   const { repository } = repositoryFixture();
-  for (const key of ['lineage:a', 'lineage:b']) {
+  for (const key of ['lineage:a', 'lineage:b', 'session:live', 'session:gone']) {
     await repository.call({ sessionKey: key, projectId: null }, 'create', {
       scope: 'session',
       name: key,
     });
   }
-  const removed = await repository.pruneSessions(new Set(['lineage:a']));
-  assert.deepEqual(removed, ['lineage:b']);
+  const removed = await repository.pruneSessionFallbacks(new Set(['live']));
+  assert.deepEqual(removed, ['session:gone']);
+  for (const sessionKey of ['lineage:a', 'lineage:b', 'session:live'])
+    assert.equal(repository.snapshot({ sessionKey }).all.length, 1);
 });
 
 test('迁入会话保留 expanded 字段且颜色统一为小写', async () => {
@@ -315,8 +320,8 @@ test('迁入会话保留 expanded 字段且颜色统一为小写', async () => {
   });
   const id = created.state.global.terms[0].id;
   const moved = await repository.call(context, 'move', {
-    fromScope: 'global',
-    toScope: 'session',
+    scope: 'global',
+    targetScope: 'session',
     id,
     color: '#AABBCC',
   });
@@ -340,17 +345,17 @@ test('跨项目相反方向并发迁移不会死锁', async () => {
   const outcome = await Promise.race([
     Promise.all([
       repository.call(ctxA, 'move', {
-        fromScope: 'project',
-        fromProjectId: 'ws-a',
-        toScope: 'project',
-        toProjectId: 'ws-b',
+        scope: 'project',
+        projectId: 'ws-a',
+        targetScope: 'project',
+        targetProjectId: 'ws-b',
         id: a.state.project.terms[0].id,
       }),
       repository.call(ctxB, 'move', {
-        fromScope: 'project',
-        fromProjectId: 'ws-b',
-        toScope: 'project',
-        toProjectId: 'ws-a',
+        scope: 'project',
+        projectId: 'ws-b',
+        targetScope: 'project',
+        targetProjectId: 'ws-a',
         id: b.state.project.terms[0].id,
       }),
     ]).then(() => 'ok'),
@@ -367,4 +372,177 @@ test('workspaceSnapshot 缺少工作区标识时拒绝', () => {
     () => repository.workspaceSnapshot(null),
     (error) => error instanceof TermsError && error.code === 'no-project',
   );
+});
+
+test('a stale move never selects another term by its new name', async () => {
+  const { repository } = repositoryFixture();
+  const context = { sessionKey: 'session:stale' };
+  const { state } = await repository.call(context, 'create', { name: 'B' });
+  await assert.rejects(
+    repository.call(context, 'update', {
+      scope: 'session',
+      targetScope: 'global',
+      id: 'deleted',
+      expectedVersion: 1,
+      name: 'B',
+    }),
+    { code: 'missing-term' },
+  );
+  assert.deepEqual(repository.snapshot(context), state);
+});
+
+test('a cross-scope update validates the note before writing either library', async () => {
+  const { repository } = repositoryFixture();
+  const context = { sessionKey: 'session:invalid' };
+  const { state } = await repository.call(context, 'create', { name: 'A' });
+  await assert.rejects(
+    repository.call(context, 'update', {
+      scope: 'session',
+      targetScope: 'global',
+      id: state.session.terms[0].id,
+      note: 123,
+    }),
+    { code: 'invalid-note' },
+  );
+  assert.deepEqual(repository.snapshot(context), state);
+});
+
+test('a failed source write rolls back new and existing targets without publishing the staged move', async () => {
+  for (const existing of [true, false]) {
+    const { repository, tables } = repositoryFixture();
+    const context = { sessionKey: 'session:move' };
+    if (existing) await repository.call(context, 'create', { scope: 'global', name: 'other' });
+    const { state } = await repository.call(context, 'create', { name: 'A' });
+    const move = { scope: 'session', targetScope: 'global', id: state.session.terms[0].id };
+    const put = tables.sessions.put;
+    tables.sessions.put = async () => {
+      assert.deepEqual(repository.snapshot(context), state);
+      assert.equal(repository.revision(context), state.revision);
+      throw Error('source failed');
+    };
+    await assert.rejects(repository.call(context, 'move', move), /source failed/);
+    assert.deepEqual(repository.snapshot(context), state);
+    assert.equal(tables.globals.size, Number(existing));
+    tables.sessions.put = put;
+    await repository.call(context, 'move', move);
+    assert.equal(repository.snapshot(context).session.terms.length, 0);
+  }
+});
+
+test('move reports both errors when compensation fails and releases the locks', async () => {
+  const { repository, tables } = repositoryFixture();
+  const context = { sessionKey: 'session:fail' };
+  const { state } = await repository.call(context, 'create', { name: 'A' });
+  tables.sessions.put = async () => {
+    throw Error('source');
+  };
+  const remove = tables.globals.delete;
+  tables.globals.delete = async () => {
+    throw Error('rollback');
+  };
+  await assert.rejects(
+    repository.call(context, 'move', {
+      scope: 'session',
+      targetScope: 'global',
+      id: state.session.terms[0].id,
+    }),
+    (e) =>
+      e instanceof AggregateError && e.errors.map((x) => x.message).join() === 'source,rollback',
+  );
+  assert.equal(repository.snapshot(context).global.terms.length, 1);
+  assert.equal(tables.moves.size, 1);
+  const reopened = createScopedTermsRepository(tables);
+  await assert.rejects(reopened.recoverMoves(), /rollback/);
+  assert.equal(tables.moves.size, 1);
+  tables.globals.delete = remove;
+  await reopened.recoverMoves();
+  assert.deepEqual(reopened.snapshot(context), state);
+  assert.equal(tables.moves.size, 0);
+  await repository.call(context, 'clear', { scope: 'global' });
+});
+
+test('fallback cleanup handles settings-only records and leaves live sessions and lineages intact', async () => {
+  const { repository } = repositoryFixture();
+  for (const sessionKey of ['session:gone', 'session:live', 'lineage:stable'])
+    await repository.call({ sessionKey }, 'setPermission', { permission: 'ask' });
+  assert.deepEqual(await repository.pruneSessionFallbacks(new Set(['live'])), ['session:gone']);
+  assert.equal(repository.permissionOf({ sessionKey: 'session:gone' }).agentPermission, 'deny');
+  for (const sessionKey of ['session:live', 'lineage:stable'])
+    assert.equal(repository.permissionOf({ sessionKey }).agentPermission, 'ask');
+});
+
+test('bulk creation keeps per-item revisions and commits nothing on invalid input', async () => {
+  const { repository } = repositoryFixture();
+  const context = { sessionKey: 'session:bulk' };
+  const items = Array.from({ length: 1000 }, (_, i) => ({ name: String(i) }));
+  await assert.rejects(
+    repository.call(context, 'createMany', { items: [...items, { name: 'bad', note: 1 }] }),
+    { code: 'invalid-note' },
+  );
+  assert.equal(repository.revision(context), 0);
+  const { state } = await repository.call(context, 'createMany', { items });
+  assert.equal(state.revision, items.length);
+  assert.equal(state.session.terms.at(-1).order, 999);
+});
+
+test('restart recovers a durable move at each write boundary without replaying a completed move', async () => {
+  for (const existed of [false, true]) {
+    const { repository, tables } = repositoryFixture();
+    const context = { sessionKey: 'lineage:restart', projectId: 'one' };
+    if (existed) await repository.call(context, 'create', { scope: 'project', name: 'keep' });
+    const { state: before } = await repository.call(context, 'create', {
+      name: 'moving',
+      note: 'private note',
+    });
+    const images = [];
+    for (const table of [tables.moves, tables.projects, tables.sessions]) {
+      const put = table.put;
+      table.put = async (key, value) => {
+        await put(key, value);
+        images.push(
+          Object.fromEntries(
+            Object.entries(tables).map(([name, t]) => [name, structuredClone(t.records)]),
+          ),
+        );
+      };
+    }
+    const { state: after } = await repository.call(context, 'move', {
+      id: before.session.terms[0].id,
+      scope: 'session',
+      targetScope: 'project',
+      name: 'renamed',
+    });
+    assert.equal(images.length, 3);
+    assert.equal(tables.moves.size, 0);
+    for (const [index, image] of images.entries()) {
+      const fresh = repositoryFixture();
+      for (const [name, records] of Object.entries(image))
+        for (const [key, value] of records) fresh.tables[name].records.set(key, value);
+      assert.equal(fresh.tables.moves.size, 1);
+      assert.ok(!JSON.stringify([...fresh.tables.moves.records.values()]).includes('private note'));
+      await fresh.repository.recoverMoves();
+      await fresh.repository.recoverMoves();
+      assert.deepEqual(fresh.repository.snapshot(context), index === 2 ? after : before);
+      assert.equal(fresh.tables.moves.size, 0);
+      assert.equal(fresh.tables.projects.size, Number(existed || index === 2));
+    }
+  }
+});
+
+test('a journal write failure leaves both libraries unchanged', async () => {
+  const { repository, tables } = repositoryFixture();
+  const context = { sessionKey: 'session:journal' };
+  const { state } = await repository.call(context, 'create', { name: 'A' });
+  tables.moves.put = async () => {
+    throw Error('journal unavailable');
+  };
+  await assert.rejects(
+    repository.call(context, 'move', {
+      scope: 'session',
+      targetScope: 'global',
+      id: state.session.terms[0].id,
+    }),
+    /journal unavailable/,
+  );
+  assert.deepEqual(repository.snapshot(context), state);
 });

@@ -11,7 +11,7 @@ const { pathToFileURL } = require('node:url');
 
 const archive =
   (require.main === module ? process.argv[2] : undefined) ||
-  'D:/Program Files/DeepSeek Harness/resources/app.asar';
+  path.join(path.dirname(process.execPath), 'resources', 'app.asar');
 const modules = process.env.DSH_VERIFY_MODULES || archive + '/dsh/node_modules/@deepseek-ai';
 const assets = path.join(modules, 'dsh-web-frontend/dist/assets');
 const candidates = fs.readdirSync(assets).filter((name) => /^index-.*\.js$/.test(name));
@@ -59,6 +59,7 @@ if (!selected) {
 assert(selected, 'Installed frontend must expose SlotCore');
 
 function loadClient(packageName, resolve, globals = {}) {
+  /** @type {{factory:Function}} */
   let declaration;
   vm.runInNewContext(readBounded(path.join(modules, packageName, 'lib/client.js')), {
     window: {

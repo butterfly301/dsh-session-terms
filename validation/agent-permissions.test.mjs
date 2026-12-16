@@ -9,16 +9,17 @@ const MAIN = [
 ];
 
 async function open(options = {}, openings = new Map()) {
-  let result;
-  await withFixture(async (root) => {
-    result = await openHost(root, 'en', openings, options);
-    const agent = result.agents[0];
-    result.mainRequest = async (action, payload = {}) =>
-      JSON.parse((await result.request(agent, action, payload)).text);
-    result.mainAgent = agent;
-    result.subAgent = result.agents[1];
+  return withFixture(async (root) => {
+    const result = await openHost(root, 'en', openings, options);
+    const [mainAgent, subAgent] = result.agents;
+    return {
+      ...result,
+      mainAgent,
+      subAgent,
+      mainRequest: async (action, payload = {}) =>
+        JSON.parse((await result.request(mainAgent, action, payload)).text),
+    };
   });
-  return result;
 }
 
 test('默认「不给权限」只注册只读查询工具', async () => {
@@ -319,4 +320,78 @@ test('session_terms_delete 审批、取消信号与缺少 scope 校验', async (
   });
   assert.match(await deleting, /en:deletedOne/);
   assert.equal((await host.mainRequest('get')).state.all.length, 0);
+});
+
+for (const action of ['update', 'move', 'delete', 'revoke']) {
+  test('approval conflicts after a concurrent change: ' + action, async () => {
+    const host = await open({ agents: MAIN }, new Map([['session-A', identity]]));
+    await host.mainRequest('setPermission', { permission: 'ask' });
+    const { state } = await host.mainRequest('create', { name: 'A', note: 'original' });
+    const id = state.all[0].id;
+    const tool = action === 'revoke' ? 'create' : action === 'delete' ? 'delete' : 'update';
+    const args =
+      tool === 'create'
+        ? { scope: 'session', name: 'B' }
+        : {
+            scope: 'session',
+            id,
+            ...(tool === 'update' ? { note: 'agent' } : {}),
+            ...(action === 'move' ? { targetScope: 'global' } : {}),
+          };
+    const writing = write(host, host.mainAgent, 'session_terms_' + tool, args);
+    const pending = await pendingFor(host, host.mainAgent);
+    if (action === 'revoke') await host.mainRequest('setPermission', { permission: 'deny' });
+    else await host.mainRequest('update', { id, name: 'A', note: 'latest' });
+    const failed = assert.rejects(writing, { code: 'conflict' });
+    const resolved = await host.mainRequest('resolveApproval', {
+      approvalId: pending.approvalId,
+      decision: 'approve',
+    });
+    await failed;
+    assert.deepEqual(resolved, { ok: false, code: 'conflict' });
+    const current = (await host.mainRequest('get')).state;
+    assert.deepEqual(current.pendingApprovals, []);
+    assert.deepEqual(
+      current.all.map((term) => [term.scope, term.note]),
+      [['session', action === 'revoke' ? 'original' : 'latest']],
+    );
+  });
+}
+
+test('a stale project operation conflicts even before the next poll', async () => {
+  const workspaces = [
+    { id: 'A', sessionIds: ['session-A'] },
+    { id: 'B', sessionIds: [] },
+  ];
+  const host = await open({ agents: MAIN, workspaces });
+  const previous = (await host.mainRequest('get')).state;
+  workspaces[0].sessionIds = [];
+  workspaces[1].sessionIds = ['session-A'];
+  const probe = await host.mainRequest('probe');
+  assert.equal(probe.projectId, 'B');
+  assert.equal(probe.revision, previous.revision);
+  const result = await host.mainRequest('create', {
+    scope: 'project',
+    name: 'stale',
+    expectedProjectId: previous.projectId,
+  });
+  assert.deepEqual(result, { ok: false, code: 'conflict' });
+  assert.deepEqual((await host.mainRequest('get')).state.all, []);
+});
+
+test('session cleanup retries a failed startup listing and stops after success', async () => {
+  let calls = 0;
+  const host = await open({
+    agents: MAIN,
+    sessionPersistence: {
+      async list() {
+        calls++;
+        if (calls === 1) throw Error('not ready');
+        return [{ id: 'session-A' }];
+      },
+    },
+  });
+  await host.mainRequest('get');
+  await host.mainRequest('get');
+  assert.equal(calls, 2);
 });

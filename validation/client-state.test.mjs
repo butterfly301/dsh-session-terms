@@ -1,15 +1,10 @@
+import { sessionWire } from './session-wire.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTermsStore, createTermsRegistry } from '../src/client/state.mjs';
 import { changeState, emptyState } from '../src/terms.mjs';
 
-const deferred = () => {
-  let resolve;
-  const promise = new Promise((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-};
+const deferred = () => Promise.withResolvers();
 const tick = async () => {
   for (let i = 0; i < 8; i++) await Promise.resolve();
 };
@@ -56,9 +51,9 @@ function backend() {
     },
     async request(sessionId, action, payload) {
       try {
-        if (action === 'probe') return { ok: true, revision: state.revision };
+        if (action === 'probe') return { ok: true, revision: state.revision, projectId: null };
         if (action !== 'get') state = changeState(state, action, payload);
-        return { ok: true, state: structuredClone(state) };
+        return { ok: true, state: sessionWire(state) };
       } catch (error) {
         return { ok: false, code: error.code };
       }
@@ -70,7 +65,7 @@ test('stale editor version fails after load advances the library revision and pr
   const server = backend(),
     store = createTermsStore('session', server.request);
   await store.load();
-  const term = store.getSnapshot().data.terms[0];
+  const term = store.getSnapshot().data.session.terms[0];
   const draft = { term, initialName: 'draft' };
   store.openEditor(draft);
   server.change('update', { id: term.id, name: term.name, note: 'remote' });
@@ -85,7 +80,7 @@ test('stale editor version fails after load advances the library revision and pr
     false,
   );
   assert.equal(server.state.terms[0].note, 'remote');
-  assert.equal(store.getSnapshot().data.terms[0].note, 'remote');
+  assert.equal(store.getSnapshot().data.session.terms[0].note, 'remote');
   assert.equal(store.getSnapshot().error.code, 'conflict');
   assert.equal(store.getSnapshot().editorRequest, draft);
   assert.equal(store.getSnapshot().busy, false);
@@ -99,7 +94,7 @@ test('revision conflicts refresh latest state while failed refreshes retain the 
     args[1] === 'get' && failRefresh ? Promise.reject(Error('offline')) : server.request(...args),
   );
   await store.load();
-  const term = store.getSnapshot().data.terms[0];
+  const term = store.getSnapshot().data.session.terms[0];
   store.openEditor({ term });
   server.change('create', { name: 'B' });
   assert.equal(
@@ -111,7 +106,7 @@ test('revision conflicts refresh latest state while failed refreshes retain the 
     }),
     false,
   );
-  assert.equal(store.getSnapshot().data.terms.length, 2);
+  assert.equal(store.getSnapshot().data.session.terms.length, 2);
   assert.equal(store.getSnapshot().error.code, 'conflict');
   server.change('create', { name: 'C' });
   failRefresh = true;
@@ -124,7 +119,7 @@ test('revision conflicts refresh latest state while failed refreshes retain the 
     }),
     false,
   );
-  assert.equal(store.getSnapshot().data.terms.length, 2);
+  assert.equal(store.getSnapshot().data.session.terms.length, 2);
   assert.equal(store.getSnapshot().error.code, 'conflict');
   assert.equal(store.getSnapshot().editorRequest.term, term);
   assert.equal(store.getSnapshot().loading, false);
@@ -134,13 +129,14 @@ test('revision conflicts refresh latest state while failed refreshes retain the 
 
 test('matching original version succeeds after unrelated changes and uses latest revision', async () => {
   const server = backend();
+  /** @type {{expectedRevision:number,expectedVersion:number}} */
   let sent;
   const store = createTermsStore('session', async (...args) => {
     if (args[1] === 'update') sent = args[2];
     return server.request(...args);
   });
   await store.load();
-  const term = store.getSnapshot().data.terms[0];
+  const term = store.getSnapshot().data.session.terms[0];
   server.change('create', { name: 'B' });
   await store.load();
   assert.equal(
@@ -175,7 +171,7 @@ test('load deduplicates, guards writes, and ignores a disposed late response', a
   assert.equal(calls, 1);
   store.dispose();
   const disposedSnapshot = store.getSnapshot();
-  pending.resolve({ ok: true, state: emptyState() });
+  pending.resolve({ ok: true, state: sessionWire(emptyState()) });
   assert.equal(await first, false);
   assert.equal(store.getSnapshot(), disposedSnapshot);
   assert.equal(before.data, null);
@@ -200,7 +196,7 @@ test('direct subscriptions have stable references and refresh cached state after
   const offRemount = subscribe(() => {});
   await store.load();
   assert.equal(gets, 2);
-  assert.equal(getSnapshot().data.terms.length, 2);
+  assert.equal(getSnapshot().data.session.terms.length, 2);
   assert.equal(store.subscribe, subscribe);
   assert.equal(store.getSnapshot, getSnapshot);
   const snapshot = getSnapshot();
@@ -217,16 +213,17 @@ test('transport and malformed states fail safely without publishing partial data
   );
   await store.load();
   const before = store.getSnapshot().data;
-  const sessionGroup = (patch) => ({
+  const patchTerm = (patch) => ({
     ...before,
-    groups: { ...before.groups, session: [{ ...before.groups.session[0], ...patch }] },
+    all: [{ ...before.all[0], ...patch }],
   });
   for (const patch of [
-    { revision: 1.5 },
-    { revision: Number.MAX_SAFE_INTEGER + 1 },
-    sessionGroup({ order: 0.5 }),
-    sessionGroup({ order: -1 }),
-    sessionGroup({ version: Infinity }),
+    emptyState(),
+    { ...before, revision: 1.5 },
+    { ...before, revision: Number.MAX_SAFE_INTEGER + 1 },
+    patchTerm({ order: 0.5 }),
+    patchTerm({ order: -1 }),
+    patchTerm({ version: Infinity }),
   ]) {
     response = async () => ({ ok: true, state: patch });
     assert.equal(await store.load(), false);
@@ -237,7 +234,7 @@ test('transport and malformed states fail safely without publishing partial data
     throw Error('network');
   };
   assert.equal(await store.load(), false);
-  assert.equal(await store.mutate('delete', { id: before.terms[0].id }), false);
+  assert.equal(await store.mutate('delete', { id: before.session.terms[0].id }), false);
   assert.equal(store.getSnapshot().data, before);
   assert.equal(store.getSnapshot().error.code, 'transport');
   assert.equal(store.getSnapshot().busy, false);
@@ -258,13 +255,13 @@ test('optimistic delete rolls back failed writes, preserves undo on failure, and
     timer,
   );
   await store.load();
-  const first = store.getSnapshot().data.terms[0];
+  const first = store.getSnapshot().data.session.terms[0];
   assert.equal(await store.mutate('delete', { id: first.id }), true);
   const undo = store.getSnapshot().undo,
     before = store.getSnapshot().data;
   pending = deferred();
-  const deletion = store.mutate('delete', { id: before.terms[0].id });
-  assert.equal(store.getSnapshot().data.terms.length, 0);
+  const deletion = store.mutate('delete', { id: before.session.terms[0].id });
+  assert.equal(store.getSnapshot().data.session.terms.length, 0);
   assert.equal(await store.mutate('clear'), false);
   pending.resolve({ ok: false, code: 'failed' });
   await deletion;
@@ -274,14 +271,14 @@ test('optimistic delete rolls back failed writes, preserves undo on failure, and
   fail = true;
   assert.equal(await store.mutate('restore', undo), false);
   assert.equal(store.getSnapshot().undo, undo);
-  assert.equal(await store.mutate('deleteMany', { ids: [before.terms[0].id] }), false);
+  assert.equal(await store.mutate('deleteMany', { ids: [before.session.terms[0].id] }), false);
   assert.equal(store.getSnapshot().undo, undo);
   timer.advance(7999);
   assert.equal(store.getSnapshot().undo, undo);
   timer.advance(1);
   assert.equal(store.getSnapshot().undo, null);
   fail = false;
-  assert.equal(await store.mutate('delete', { id: before.terms[0].id }), true);
+  assert.equal(await store.mutate('delete', { id: before.session.terms[0].id }), true);
   assert.ok(store.getSnapshot().undo);
   assert.equal(await store.mutate('deleteMany', { ids: [first.id] }), false);
   // A successful batch clears the prior single-delete undo.
@@ -305,7 +302,7 @@ test('disposed writes never publish late results', async () => {
   const mutation = store.mutate('clear');
   store.dispose();
   const snapshot = store.getSnapshot();
-  pending.resolve({ ok: true, state: { revision: 2, expanded: false, terms: [] } });
+  pending.resolve({ ok: true, state: sessionWire({ revision: 2, expanded: false, terms: [] }) });
   assert.equal(await mutation, false);
   assert.equal(store.getSnapshot(), snapshot);
 });
@@ -359,7 +356,7 @@ test('registry defers TTL eviction for pending loads and writes, resubscribe pre
   timer.advance(60);
   assert.equal(registry.size, 1);
   off = store.subscribe(() => {});
-  blocked.resolve({ ok: true, state: server.state });
+  blocked.resolve({ ok: true, state: sessionWire(server.state) });
   await loading;
   block = true;
   blocked = deferred();
@@ -369,10 +366,10 @@ test('registry defers TTL eviction for pending loads and writes, resubscribe pre
   assert.equal(registry.size, 1);
   off = store.subscribe(() => {});
   assert.equal(registry.forSession('A'), store);
-  blocked.resolve({ ok: true, state: { revision: 2, expanded: false, terms: [] } });
+  blocked.resolve({ ok: true, state: sessionWire({ revision: 2, expanded: false, terms: [] }) });
   assert.equal(await writing, true);
   await store.load();
-  assert.equal(store.getSnapshot().data.terms.length, 0);
+  assert.equal(store.getSnapshot().data.session.terms.length, 0);
   off();
   timer.advance(60);
   assert.equal(registry.size, 0);
@@ -397,14 +394,14 @@ test('first subscription during a write queues one refresh shared with foregroun
   const first = store.load();
   assert.equal(store.load(), first);
   assert.equal(gets, 1);
-  write.resolve({ ok: true, state: response });
+  write.resolve({ ok: true, state: sessionWire(response) });
   server.change('create', { name: 'C' });
   assert.equal(await mutation, true);
   assert.equal(await first, true);
   assert.equal(gets, 2);
   assert.equal(store.getSnapshot().data.revision, 3);
   assert.deepEqual(
-    store.getSnapshot().data.terms.map((term) => term.name),
+    store.getSnapshot().data.session.terms.map((term) => term.name),
     ['A', 'B', 'C'],
   );
   off();
@@ -422,7 +419,7 @@ test('internal conflict refresh bypasses the external write queue without deadlo
     return gets === 2 ? internalRead.promise : server.request(...args);
   });
   await store.load();
-  const term = store.getSnapshot().data.terms[0];
+  const term = store.getSnapshot().data.session.terms[0];
   store.openEditor({ term });
   const mutation = store.mutate('update', {
     id: term.id,
@@ -436,7 +433,7 @@ test('internal conflict refresh bypasses the external write queue without deadlo
   assert.equal(gets, 2);
   assert.equal(store.load(), queued);
   server.change('create', { name: 'B' });
-  internalRead.resolve({ ok: true, state: structuredClone(server.state) });
+  internalRead.resolve({ ok: true, state: sessionWire(server.state) });
   server.change('create', { name: 'C' });
   assert.equal(await mutation, false);
   assert.equal(await queued, true);
@@ -461,7 +458,7 @@ test('dispose resolves queued refresh waiters false without waiting for a late w
   const queued = store.load();
   store.dispose();
   assert.equal(await queued, false);
-  write.resolve({ ok: true, state: { revision: 2, expanded: false, terms: [] } });
+  write.resolve({ ok: true, state: sessionWire({ revision: 2, expanded: false, terms: [] }) });
   assert.equal(await mutation, false);
   assert.equal(gets, 1);
 });
@@ -485,10 +482,10 @@ test('expired registry entries keep a queued refresh alive until the read settle
   const mutation = store.mutate('clear');
   const queued = store.load();
   timer.advance(100);
-  write.resolve({ ok: true, state: { revision: 2, expanded: false, terms: [] } });
+  write.resolve({ ok: true, state: sessionWire({ revision: 2, expanded: false, terms: [] }) });
   assert.equal(await mutation, true);
   assert.equal(registry.size, 1);
-  refresh.resolve({ ok: true, state: { revision: 3, expanded: true, terms: [] } });
+  refresh.resolve({ ok: true, state: sessionWire({ revision: 3, expanded: true, terms: [] }) });
   assert.equal(await queued, true);
   assert.equal(store.getSnapshot().data.revision, 3);
   assert.equal(registry.size, 0);
@@ -517,7 +514,7 @@ test('registry disposal waits for pending writes to settle and refreshActive onl
   registry.dispose();
   assert.equal(registry.size, 1);
   assert.throws(() => registry.forSession('new'), /disposed/);
-  pending.resolve({ ok: true, state: { revision: 2, expanded: false, terms: [] } });
+  pending.resolve({ ok: true, state: sessionWire({ revision: 2, expanded: false, terms: [] }) });
   assert.equal(await mutation, true);
   assert.equal(registry.size, 0);
   assert.equal(timer.size, 0);
@@ -607,10 +604,6 @@ test('scoped wire snapshot derives groups, effective and layer lists from all', 
   assert.deepEqual(
     data.effective.map((term) => term.name),
     ['白框', '长条', '列表条'],
-  );
-  assert.deepEqual(
-    data.terms.map((term) => term.name),
-    ['白框', '列表条', '长条'],
   );
   assert.deepEqual(
     data.session.terms.map((term) => [term.name, term.id]),

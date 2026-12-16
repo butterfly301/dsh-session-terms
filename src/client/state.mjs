@@ -1,207 +1,21 @@
-import { isTermColor } from '../color.mjs';
-
-const SCOPES = ['session', 'project', 'global'];
-const PERMISSIONS = ['deny', 'ask', 'allow'];
-
-function validTerms(terms) {
-  if (!Array.isArray(terms)) return false;
-  const ids = new Set();
-  const names = new Set();
-  return terms.every((term) => {
-    if (
-      !term ||
-      typeof term.id !== 'string' ||
-      !term.id ||
-      typeof term.name !== 'string' ||
-      !term.name.trim() ||
-      term.name !== term.name.trim() ||
-      typeof term.note !== 'string' ||
-      (term.color != null && !isTermColor(term.color)) ||
-      !Number.isSafeInteger(term.version) ||
-      term.version < 1 ||
-      !Number.isSafeInteger(term.order) ||
-      term.order < 0 ||
-      ids.has(term.id) ||
-      names.has(term.name)
-    )
-      return false;
-    ids.add(term.id);
-    names.add(term.name);
-    return true;
-  });
-}
-
-function validData(data) {
-  if (!data || !Number.isSafeInteger(data.revision) || data.revision < 0) return false;
-  // A legacy snapshot carries only one library; newer hosts send scoped layers.
-  if (!data.session) {
-    return typeof data.expanded === 'boolean' && validTerms(data.terms);
-  }
-  if (
-    typeof data.expanded !== 'boolean' ||
-    !PERMISSIONS.includes(data.permission) ||
-    !Number.isSafeInteger(data.session?.revision) ||
-    !Number.isSafeInteger(data.global?.revision) ||
-    !(
-      data.project === null ||
-      data.project === undefined ||
-      Number.isSafeInteger(data.project.revision)
-    )
-  )
-    return false;
-  // The scoped wire shapes: either the complete list alone, or that list beside
-  // the grouped view, without the per-layer term copies the client derives.
-  if (data.all !== undefined) {
-    return (
-      Array.isArray(data.all) &&
-      data.all.every((term) => SCOPES.includes(term.scope) && Number.isSafeInteger(term.order)) &&
-      (data.groups === undefined ||
-        (Array.isArray(data.groups.session) &&
-          Array.isArray(data.groups.project) &&
-          Array.isArray(data.groups.global) &&
-          validTerms(data.groups.session) &&
-          validTerms(data.groups.project) &&
-          validTerms(data.groups.global)))
-    );
-  }
-  // A host that still ships the full scoped snapshot.
-  return (
-    validTerms(data.terms) &&
-    validTerms(data.session.terms) &&
-    validTerms(data.global.terms) &&
-    (data.project === null || data.project === undefined || validTerms(data.project.terms)) &&
-    Array.isArray(data.effective) &&
-    Array.isArray(data.all)
-  );
-}
-
-const sorted = (terms) =>
-  [...(terms ?? [])].sort((a, b) => a.order - b.order).map((term) => ({ ...term }));
-
-const bare = (term) => {
-  const { scope, shadowedBy, ...rest } = term;
-  return { ...rest };
-};
-
-/**
- * Normalize one aggregate snapshot into the client's full shape: every term
- * list arrives sorted, and a trimmed payload re-derives the effective, group and
- * per-layer lists from `groups` and `all`.
- */
-export function normalized(state) {
-  if (!state.session) {
-    // Legacy single-library payload: the whole list is the session layer.
-    const terms = sorted(state.terms);
-    const effective = terms.map((term) => ({ ...term, scope: 'session', shadowedBy: null }));
-    return {
-      ...state,
-      terms,
-      session: { revision: state.revision, terms },
-      project: null,
-      global: { revision: 0, terms: [] },
-      effective,
-      groups: { session: effective, project: [], global: [] },
-      all: effective,
-      permission: state.permission ?? 'deny',
-      projectId: null,
-      pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : [],
-    };
-  }
-  const all = Array.isArray(state.all) ? state.all.map((term) => ({ ...term })) : [];
-  // `all` already orders session, project, global and each layer by order; a
-  // shadowed entry is exactly one the effective view omits.
-  const groups = state.groups
-    ? {
-        session: (state.groups.session ?? []).map((term) => ({ ...term })),
-        project: (state.groups.project ?? []).map((term) => ({ ...term })),
-        global: (state.groups.global ?? []).map((term) => ({ ...term })),
-      }
-    : {
-        session: all.filter((term) => term.scope === 'session').map((term) => ({ ...term })),
-        project: all
-          .filter((term) => term.scope === 'project' && term.shadowedBy === null)
-          .map((term) => ({ ...term })),
-        global: all
-          .filter((term) => term.scope === 'global' && term.shadowedBy === null)
-          .map((term) => ({ ...term })),
-      };
-  const effective = Array.isArray(state.effective)
-    ? state.effective.map((term) => ({ ...term }))
-    : all.filter((term) => !term.shadowedBy).map((term) => ({ ...term }));
-  const layer = (scope, record) => {
-    if (Array.isArray(record?.terms))
-      return { revision: record.revision, terms: sorted(record.terms) };
-    return {
-      revision: record?.revision ?? 0,
-      terms: sorted(all.filter((term) => term.scope === scope)).map(bare),
-    };
-  };
-  return {
-    ...state,
-    session: layer('session', state.session),
-    project: state.project ? layer('project', state.project) : null,
-    global: layer('global', state.global),
-    terms: Array.isArray(state.terms) ? sorted(state.terms) : sorted(effective).map(bare),
-    effective,
-    groups,
-    all,
-    pendingApprovals: Array.isArray(state.pendingApprovals) ? state.pendingApprovals : [],
-  };
-}
+import { validData, normalized } from '../snapshot.mjs';
 
 function acceptableRevision(previous, next) {
   if (!previous) return true;
-  if ((previous.projectId ?? null) !== (next.projectId ?? null)) return true;
+  if (previous.projectId !== next.projectId) return true;
   return next.revision >= previous.revision;
 }
 
-const errorOf = (result) =>
-  result?.ok === false
-    ? {
-        ...(typeof result.error === 'object' && result.error ? result.error : {}),
-        code: result.code ?? result.error?.code ?? 'failed',
-      }
-    : { code: 'invalid' };
+const errorOf = (result) => ({ code: result?.ok === false ? result.code : 'invalid' });
 
 const internals = new WeakMap();
 
-/** The library revision a scoped write compares against. */
-function revisionOf(data, scope) {
-  if (scope === 'global') return data.global?.revision ?? 0;
-  if (scope === 'project') return data.project?.revision ?? 0;
-  return data.session?.revision ?? data.revision;
-}
-
-function libraryOf(data, scope) {
-  if (scope === 'global') return data.global;
-  if (scope === 'project') return data.project;
-  return data.session ?? { revision: data.revision, terms: data.terms };
-}
-
 /** Apply a delete locally so the chip or row disappears before the write lands. */
 function withoutTerm(data, scope, id) {
-  if (!data?.session) {
-    return { ...data, terms: (data?.terms ?? []).filter((term) => term.id !== id) };
-  }
-  const drop = (terms) => (terms ?? []).filter((term) => term.id !== id);
-  return {
+  return normalized({
     ...data,
-    terms: drop(data.terms),
-    effective: drop(data.effective),
-    all: drop(data.all),
-    groups: {
-      session: drop(data.groups?.session),
-      project: drop(data.groups?.project),
-      global: drop(data.groups?.global),
-    },
-    session:
-      scope === 'session' ? { ...data.session, terms: drop(data.session.terms) } : data.session,
-    project:
-      scope === 'project' && data.project
-        ? { ...data.project, terms: drop(data.project.terms) }
-        : data.project,
-    global: scope === 'global' ? { ...data.global, terms: drop(data.global.terms) } : data.global,
-  };
+    all: data.all.filter((term) => term.scope !== scope || term.id !== id),
+  });
 }
 
 export function createTermsStore(sessionId, request, options = {}) {
@@ -242,9 +56,23 @@ function makeStore(sessionId, request, options, lifecycle) {
   const listeners = new Set();
   const publish = (patch) => {
     if (!alive) return;
+    if (
+      patch.data &&
+      snapshot.undo?.scope === 'project' &&
+      patch.data.projectId !== snapshot.data.projectId
+    ) {
+      cancel(undoTimer);
+      undoTimer = undefined;
+      patch.undo = null;
+    }
     snapshot = { ...snapshot, ...patch };
     for (const listener of listeners) listener();
   };
+  function accepts(result, previous) {
+    return (
+      result?.ok === true && validData(result.state) && acceptableRevision(previous, result.state)
+    );
+  }
   const call = async (action, payload) => {
     try {
       return await request(sessionId, action, payload);
@@ -269,11 +97,7 @@ function makeStore(sessionId, request, options, lifecycle) {
       try {
         const result = await call('get', {});
         if (!alive) return false;
-        if (
-          result?.ok === true &&
-          validData(result.state) &&
-          acceptableRevision(snapshot.data, result.state)
-        ) {
+        if (accepts(result, snapshot.data)) {
           resetProbe();
           publish({ data: normalized(result.state), ...(preserveError ? {} : { error: null }) });
           return true;
@@ -330,7 +154,10 @@ function makeStore(sessionId, request, options, lifecycle) {
             nextProbeAt = Date.now() + PROBE_BASE;
             return false;
           }
-          if (result.revision !== snapshot.data.revision) {
+          if (
+            result.projectId !== snapshot.data.projectId ||
+            result.revision !== snapshot.data.revision
+          ) {
             resetProbe();
             return await load(false, true, true);
           }
@@ -349,29 +176,40 @@ function makeStore(sessionId, request, options, lifecycle) {
       if (!alive || writing || pendingLoad || !snapshot.data) return false;
       const previous = snapshot.data;
       const scope = payload.scope ?? 'session';
-      const expectedRevision = revisionOf(previous, scope);
+      if (action === 'restore' && scope === 'project' && payload.projectId !== previous.projectId)
+        return false;
+      const library = previous[scope];
+      if (!library) return false;
+      const expectedRevision = library.revision;
       writing = true;
       const optimistic =
-        action === 'delete' && libraryOf(previous, scope)
-          ? { data: withoutTerm(previous, scope, payload.id) }
-          : {};
+        action === 'delete' ? { data: withoutTerm(previous, scope, payload.id) } : {};
       publish({ busy: true, error: null, ...optimistic });
       lifecycle();
       try {
-        const result = await call(action, { ...payload, scope, expectedRevision });
+        const result = await call(action, {
+          ...payload,
+          scope,
+          expectedRevision,
+          ...(scope === 'project' || payload.targetScope === 'project' || action === 'setPermission'
+            ? { expectedProjectId: previous.projectId }
+            : {}),
+        });
         if (!alive) return false;
-        if (
-          result?.ok === true &&
-          validData(result.state) &&
-          acceptableRevision(previous, result.state)
-        ) {
+        if (accepts(result, previous)) {
           publish({ data: normalized(result.state), error: null });
           if (action === 'delete') {
-            const library = libraryOf(previous, scope);
-            const index = library?.terms.findIndex((term) => term.id === payload.id) ?? -1;
+            const index = library.terms.findIndex((term) => term.id === payload.id);
             if (index >= 0) {
               cancel(undoTimer);
-              publish({ undo: { scope, term: library.terms[index], index } });
+              publish({
+                undo: {
+                  scope,
+                  term: library.terms[index],
+                  index,
+                  ...(scope === 'project' ? { projectId: previous.projectId } : {}),
+                },
+              });
               undoTimer = schedule(() => {
                 undoTimer = undefined;
                 publish({ undo: null });
@@ -400,10 +238,13 @@ function makeStore(sessionId, request, options, lifecycle) {
       if (!alive) return false;
       const result = await call('resolveApproval', payload);
       if (!alive) return false;
-      if (result?.ok === true && validData(result.state))
-        publish({ data: normalized(result.state) });
-      else publish({ error: errorOf(result) });
-      return result?.ok === true;
+      if (accepts(result, snapshot.data)) publish({ data: normalized(result.state) });
+      else {
+        publish({ error: errorOf(result) });
+        await load(false, true, true);
+        return false;
+      }
+      return true;
     },
     openEditor: (editorRequest) => publish({ editorRequest, error: null }),
     closeEditor: () => publish({ editorRequest: null }),
@@ -498,5 +339,3 @@ export function createTermsRegistry(request, options = {}) {
     },
   };
 }
-
-export { SCOPES };

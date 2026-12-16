@@ -81,28 +81,43 @@ export class TermsError extends Error {
   }
 }
 
-function nameOf(value) {
+export function nameOf(value) {
   if (typeof value !== 'string' || !value.trim()) throw new TermsError('invalid-name');
   return value.trim();
 }
-function noteOf(value) {
+export function noteOf(value) {
   if (typeof value !== 'string') throw new TermsError('invalid-note');
   return value;
 }
-function colorOf(value) {
+export function colorOf(value) {
   if (value === undefined || value === null) return null;
   if (!isTermColor(value)) throw new TermsError('invalid-color');
   return value.toLowerCase();
 }
-function checkDuplicate(state, name, except) {
+export function checkDuplicate(state, name, except) {
   if (state.terms.some((term) => term.id !== except && term.name === name))
     throw new TermsError('duplicate-name');
 }
-function requireTerm(state, id) {
+export function requireTerm(state, id, expectedVersion) {
   const term = state.terms.find((term) => term.id === id);
   if (!term) throw new TermsError('missing-term');
+  if (expectedVersion !== undefined && expectedVersion !== term.version)
+    throw new TermsError('conflict');
   return term;
 }
+/** @param {{note?: string, color?:string|null}} fields */
+export function createTerm(name, fields, order) {
+  const { note, color } = fields;
+  return {
+    id: randomUUID(),
+    name,
+    note: noteOf(note ?? ''),
+    color: colorOf(color),
+    version: 1,
+    order,
+  };
+}
+
 function normalize(state) {
   return {
     ...state,
@@ -118,24 +133,13 @@ export function changeState(current, action, payload = {}) {
   const state = structuredClone(current);
   switch (action) {
     case 'create': {
-      const name = nameOf(payload.name),
-        note = noteOf(payload.note ?? ''),
-        color = colorOf(payload.color);
+      const name = nameOf(payload.name);
       checkDuplicate(state, name);
-      state.terms.push({
-        id: randomUUID(),
-        name,
-        note,
-        color,
-        version: 1,
-        order: state.terms.length,
-      });
+      state.terms.push(createTerm(name, payload, state.terms.length));
       break;
     }
     case 'update': {
-      const term = requireTerm(state, payload.id);
-      if (payload.expectedVersion !== undefined && payload.expectedVersion !== term.version)
-        throw new TermsError('conflict');
+      const term = requireTerm(state, payload.id, payload.expectedVersion);
       const name = nameOf(payload.name),
         note = noteOf(payload.note),
         color = payload.color === undefined ? (term.color ?? null) : colorOf(payload.color);
@@ -149,7 +153,7 @@ export function changeState(current, action, payload = {}) {
       break;
     }
     case 'delete': {
-      requireTerm(state, payload.id);
+      requireTerm(state, payload.id, payload.expectedVersion);
       state.terms = state.terms.filter((term) => term.id !== payload.id);
       break;
     }
@@ -200,14 +204,14 @@ export function changeState(current, action, payload = {}) {
       break;
     case 'reorder': {
       const ids = payload.ids;
+      const terms = new Map(state.terms.map((term) => [term.id, term]));
       if (
         !Array.isArray(ids) ||
         ids.length !== state.terms.length ||
         new Set(ids).size !== ids.length ||
-        ids.some((id) => !state.terms.some((term) => term.id === id))
+        ids.some((id) => !terms.has(id))
       )
         throw new TermsError('invalid-order');
-      const terms = new Map(state.terms.map((term) => [term.id, term]));
       state.terms = ids.map((id) => terms.get(id));
       break;
     }
@@ -221,47 +225,4 @@ export function changeState(current, action, payload = {}) {
       throw new TermsError('unknown-action');
   }
   return normalize(state);
-}
-
-/**
- * Build the terms store over one storage table.
- *
- * The store is keyed by an opaque terms-library key, not by Session id: several
- * Sessions of one conversation lineage address the same record. Encoding the key
- * for the table is this module's business; callers never see the on-disk name.
- *
- * @param {{ get: (key: string) => unknown, put: (key: string, value: unknown) => Promise<void> }} table
- * @returns the store used by the command, the lookup tool, and the context gate.
- */
-export function createTermsRepository(table) {
-  const queues = new Map();
-  const assertKey = (key) => {
-    if (typeof key !== 'string' || !key) throw new TermsError('invalid-session');
-  };
-  const get = (key) => {
-    assertKey(key);
-    return structuredClone(table.get(recordKey(key)) ?? emptyState());
-  };
-  return {
-    get,
-    async call(key, action, payload = {}) {
-      assertKey(key);
-      if (action === 'get') return { ok: true, state: get(key) };
-      const preceding = queues.get(key) ?? Promise.resolve();
-      const operation = preceding
-        .catch(() => {})
-        .then(async () => {
-          const before = get(key);
-          const after = changeState(before, action, payload);
-          if (after !== before) await table.put(recordKey(key), after);
-          return { ok: true, state: get(key) };
-        });
-      queues.set(key, operation);
-      try {
-        return await operation;
-      } finally {
-        if (queues.get(key) === operation) queues.delete(key);
-      }
-    },
-  };
 }

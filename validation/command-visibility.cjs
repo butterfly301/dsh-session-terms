@@ -89,6 +89,7 @@ async function main() {
     ];
   }
   let removeStock = registry.register(commandDefinition);
+  /** @type {()=>void} */
   let removeFilter;
   try {
     assembler.replaceWindow(lifecycle('session-terms', 'initial', 1), false);

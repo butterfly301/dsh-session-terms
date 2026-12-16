@@ -95,9 +95,9 @@ test('empty and default-color libraries never observe or retain message churn', 
         callback(records);
       });
     }
-    observe(...args) {
+    observe(target, options) {
       observations++;
-      this.observer.observe(...args);
+      this.observer.observe(target, options);
     }
     disconnect() {
       this.observer.disconnect();
@@ -129,9 +129,9 @@ test('resetting the last color disconnects observation, cancels pending work and
     constructor(callback) {
       this.observer = new f.dom.window.MutationObserver(callback);
     }
-    observe(...args) {
+    observe(target, options) {
       observations++;
-      this.observer.observe(...args);
+      this.observer.observe(target, options);
     }
     disconnect() {
       disconnects++;
@@ -248,14 +248,14 @@ test('eligibility attribute changes clear and restore cached prose ranges', asyn
   highlighter.setTerms([term('api', 'API')]);
   const paragraph = f.root.querySelector('p');
   const flow = f.root.querySelector('[data-chat-flow-kind]');
-  for (const [element, name, value] of [
+  for (const [element, name, value] of /** @type {const} */ ([
     [paragraph, 'data-text-interaction-exclude', ''],
     [paragraph, 'contenteditable', 'true'],
     [paragraph, 'role', 'textbox'],
     [flow, 'data-variant', 'think'],
     [flow, 'data-chat-flow-kind', 'tool-call'],
     [paragraph, 'data-code-block-content', ''],
-  ]) {
+  ])) {
     const before = element.getAttribute(name);
     element.setAttribute(name, value);
     await f.settle();
@@ -491,7 +491,7 @@ test('streaming Markdown accepts CSS-module hash changes only in the direct assi
 test('real observer refreshes character data, replaced nodes, and hidden rerenders', async (t) => {
   const f = fixture(t, assistant('<p id="message">API</p>'));
   f.mount().setTerms([term('api', 'API')]);
-  const paragraph = f.document.querySelector('#message');
+  const paragraph = f.document.getElementById('message');
   const text = paragraph.firstChild;
   text.nodeValue = 'API API';
   await f.settle();

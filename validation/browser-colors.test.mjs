@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { normalized } from '../src/snapshot.mjs';
 import { createTermsStore } from '../src/client/state.mjs';
 import { startColorFixture } from './browser-colors.mjs';
 
 async function withFixture(t) {
   const fixture = await startColorFixture();
   t.after(() => fixture.close());
+  /** @param {unknown} sessionId */
   const command = async (action, payload = {}, sessionId = fixture.sessionId) => {
     const response = await fetch(fixture.endpoint, {
       method: 'POST',
@@ -26,7 +28,7 @@ test('color fixture serves real seeded repository state through HTTP', async (t)
   assert.equal(result.state.revision, 2);
   assert.equal(result.state.expanded, false);
   assert.deepEqual(
-    result.state.terms.map(({ name, note, color, version, order }) => ({
+    result.state.all.map(({ name, note, color, version, order }) => ({
       name,
       note,
       color,
@@ -44,15 +46,15 @@ test('color fixture serves real seeded repository state through HTTP', async (t)
       },
     ],
   );
-  assert.equal(new Set(result.state.terms.map(({ id }) => id)).size, 2);
-  for (const term of result.state.terms) assert.match(term.id, /^[\da-f-]{36}$/);
+  assert.equal(new Set(result.state.all.map(({ id }) => id)).size, 2);
+  for (const term of result.state.all) assert.match(term.id, /^[\da-f-]{36}$/);
 });
 
 test('HTTP create, update, default reset, delete, restore, reorder and deleteMany use domain behavior', async (t) => {
   const { command } = await withFixture(t);
   let result = await command('create', { name: '  New term  ', color: '#AbC09F' });
   assert.equal(result.ok, true);
-  let term = result.state.terms.at(-1);
+  let term = result.state.all.at(-1);
   assert.equal(term.name, 'New term');
   assert.equal(term.note, '');
   assert.equal(term.color, '#abc09f');
@@ -64,52 +66,52 @@ test('HTTP create, update, default reset, delete, restore, reorder and deleteMan
     expectedVersion: term.version,
     expectedRevision: result.state.revision,
   });
-  term = result.state.terms.at(-1);
+  term = result.state.all.at(-1);
   assert.equal(term.color, '#abc09f');
   assert.equal(term.version, 2);
   result = await command('update', { ...term, color: null });
-  term = result.state.terms.at(-1);
+  term = result.state.all.at(-1);
   assert.equal(term.color, null);
   assert.equal(term.version, 3);
   const beforeDelete = result.state;
   result = await command('delete', { id: term.id });
-  assert.equal(result.state.terms.length, 2);
+  assert.equal(result.state.all.length, 2);
   assert.equal(
-    result.state.terms.some(({ id }) => id === term.id),
+    result.state.all.some(({ id }) => id === term.id),
     false,
   );
   result = await command('restore', { term, index: 1 });
-  assert.deepEqual(result.state.terms[1], { ...term, order: 1 });
-  const ids = result.state.terms.map(({ id }) => id).reverse();
+  assert.deepEqual(result.state.all[1], { ...term, order: 1 });
+  const ids = result.state.all.map(({ id }) => id).reverse();
   result = await command('reorder', { ids });
   assert.deepEqual(
-    result.state.terms.map(({ id }) => id),
+    result.state.all.map(({ id }) => id),
     ids,
   );
   assert.deepEqual(
-    result.state.terms.map(({ order }) => order),
+    result.state.all.map(({ order }) => order),
     [0, 1, 2],
   );
   result = await command('deleteMany', { ids: [ids[0], ids[1]] });
   assert.deepEqual(
-    result.state.terms.map(({ id }) => id),
+    result.state.all.map(({ id }) => id),
     [ids[2]],
   );
-  assert.equal(result.state.terms[0].order, 0);
+  assert.equal(result.state.all[0].order, 0);
   assert.equal(result.state.revision, beforeDelete.revision + 4);
   result = await command('create', { name: 'Default color' });
-  assert.equal(result.state.terms.at(-1).color, null);
+  assert.equal(result.state.all.at(-1).color, null);
   result = await command('setExpanded', { expanded: true });
   assert.equal(result.state.expanded, true);
   result = await command('clear');
-  assert.deepEqual(result.state.terms, []);
+  assert.deepEqual(result.state.all, []);
   assert.equal(result.state.expanded, true);
 });
 
 test('HTTP rejects stale revision and term version CAS without changing state', async (t) => {
   const { command } = await withFixture(t);
   const before = await command('get');
-  const term = before.state.terms[0];
+  const term = before.state.all[0];
   for (const payload of [
     { expectedRevision: before.state.revision - 1 },
     { expectedVersion: term.version - 1 },
@@ -135,7 +137,7 @@ test('HTTP rejects stale revision and term version CAS without changing state', 
 test('HTTP rejects invalid colors on create, update and restore atomically', async (t) => {
   const { command } = await withFixture(t);
   const before = await command('get');
-  const term = before.state.terms[0];
+  const term = before.state.all[0];
   for (const color of [
     '',
     'red',
@@ -160,7 +162,7 @@ test('HTTP rejects invalid colors on create, update and restore atomically', asy
 test('HTTP semantic no-ops preserve revision and term version', async (t) => {
   const { command } = await withFixture(t);
   const before = await command('get');
-  const term = before.state.terms[0];
+  const term = before.state.all[0];
   assert.deepEqual(await command('update', { ...term, color: term.color.toUpperCase() }), before);
   assert.deepEqual(
     await command('update', { id: term.id, name: term.name, note: term.note }),
@@ -176,11 +178,11 @@ test('HTTP returns code-only errors for unsupported actions, invalid commands an
   for (const [action, payload, code] of [
     ['unsupported', {}, 'unknown-action'],
     ['delete', { id: 'absent' }, 'missing-term'],
-    ['deleteMany', { ids: [before.state.terms[0].id, 'absent'] }, 'missing-term'],
+    ['deleteMany', { ids: [before.state.all[0].id, 'absent'] }, 'missing-term'],
     ['deleteMany', { ids: [] }, 'invalid-selection'],
     ['reorder', { ids: [] }, 'invalid-order'],
     ['restore', { term: {} }, 'invalid-restore'],
-    ['create', { name: before.state.terms[0].name }, 'duplicate-name'],
+    ['create', { name: before.state.all[0].name }, 'duplicate-name'],
     ['setExpanded', { expanded: 'yes' }, 'invalid-expanded'],
   ]) {
     assert.deepEqual(await command(action, payload), { ok: false, code });
@@ -220,7 +222,12 @@ test('HTTP fixture restricts the endpoint and rejects malformed requests', async
     });
     assert.deepEqual(await response.json(), { ok: false, code: 'invalid-request' });
   }
-  for (const [target, options, status, code] of [
+  for (const [
+    target,
+    options,
+    status,
+    code,
+  ] of /** @type {[URL|string,RequestInit,number,string][]} */ ([
     [endpoint, {}, 405, 'method-not-allowed'],
     [endpoint, { method: 'POST', body: '{}' }, 415, 'invalid-content-type'],
     [
@@ -230,7 +237,7 @@ test('HTTP fixture restricts the endpoint and rejects malformed requests', async
       'invalid-origin',
     ],
     [new URL('/other/terms', url), {}, 404, 'not-found'],
-  ]) {
+  ])) {
     const response = await fetch(target, options);
     assert.equal(response.status, status);
     assert.deepEqual(await response.json(), { ok: false, code });
@@ -242,8 +249,8 @@ test('fixture instances have separate in-memory repositories', async (t) => {
   const first = await withFixture(t);
   const second = await withFixture(t);
   await first.command('clear');
-  assert.deepEqual((await first.command('get')).state.terms, []);
-  assert.equal((await second.command('get')).state.terms.length, 2);
+  assert.deepEqual((await first.command('get')).state.all, []);
+  assert.equal((await second.command('get')).state.all.length, 2);
 });
 
 test('production terms store uses HTTP for mutation, conflict refresh and undo restore', async (t) => {
@@ -251,18 +258,18 @@ test('production terms store uses HTTP for mutation, conflict refresh and undo r
   const store = createTermsStore('demo', (_sessionId, action, payload) => command(action, payload));
   t.after(() => store.dispose());
   assert.equal(await store.load(), true);
-  const term = store.getSnapshot().data.terms[0];
+  const term = store.getSnapshot().data.session.terms[0];
   assert.equal(await store.mutate('delete', { id: term.id }), true);
-  assert.equal(store.getSnapshot().data.terms.length, 1);
+  assert.equal(store.getSnapshot().data.session.terms.length, 1);
   const undo = store.getSnapshot().undo;
   assert.deepEqual(undo, { scope: 'session', term, index: 0 });
   assert.equal(await store.mutate('restore', undo), true);
-  assert.deepEqual(store.getSnapshot().data.terms[0], term);
+  assert.deepEqual(store.getSnapshot().data.session.terms[0], term);
   assert.equal(store.getSnapshot().undo, null);
   await command('create', { name: 'External change' });
   assert.equal(await store.mutate('update', { ...term, color: null }), false);
   assert.equal(store.getSnapshot().error.code, 'conflict');
-  assert.deepEqual(store.getSnapshot().data, (await command('get')).state);
+  assert.deepEqual(store.getSnapshot().data, normalized((await command('get')).state));
   assert.equal(await store.mutate('unsupported'), false);
   assert.equal(store.getSnapshot().error.code, 'unknown-action');
 });

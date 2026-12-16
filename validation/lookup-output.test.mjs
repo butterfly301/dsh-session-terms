@@ -7,19 +7,21 @@ const MAIN = [{ id: 'session-A', header: {} }];
 const workspace = { id: 'ws-1', title: 'Cur', path: '/work/cur', sessionIds: ['session-A'] };
 
 async function open(options = {}) {
-  let result;
-  await withFixture(async (root) => {
-    result = await openHost(root, 'en', new Map([['session-A', identity]]), {
+  return withFixture(async (root) => {
+    const result = await openHost(root, 'en', new Map([['session-A', identity]]), {
       agents: MAIN,
       workspaces: [workspace],
       ...options,
     });
-    result.mainRequest = async (action, payload = {}) =>
-      JSON.parse((await result.request(result.agents[0], action, payload)).text);
-    result.mainAgent = result.agents[0];
-    result.lookup = result.agents[0];
+    const [mainAgent, subAgent] = result.agents;
+    return {
+      ...result,
+      mainAgent,
+      subAgent,
+      mainRequest: async (action, payload = {}) =>
+        JSON.parse((await result.request(mainAgent, action, payload)).text),
+    };
   });
-  return result;
 }
 
 const lines = (value) => (value === '' ? [] : value.split('\n'));

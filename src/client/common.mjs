@@ -1,3 +1,15 @@
+import { PERMISSION_LEVELS } from '../snapshot.mjs';
+export const PERMISSION_LABEL = {
+  deny: 'permissionDeny',
+  ask: 'permissionAsk',
+  allow: 'permissionAllow',
+};
+export const SCOPE_LABEL = {
+  session: 'scopeSession',
+  project: 'scopeProject',
+  global: 'scopeGlobal',
+};
+
 const ICON_PATHS = {
   close: 'M4 4l8 8M12 4l-8 8',
   add: 'M8 3v10M3 8h10',
@@ -197,5 +209,39 @@ export function createUiPrimitives(React, errorCodes) {
     );
   }
 
-  return { button, iconButton, permissionIcon, checkIcon, Modal, Status, errorText };
+  function PermissionSwitch({ permission, onChange, disabled, t }) {
+    return h(
+      'div',
+      { className: 'st-perm-row', role: 'group', 'aria-label': t('permissionBadge') },
+      h('span', { className: 'st-perm-caption' }, t('permissionBadge')),
+      PERMISSION_LEVELS.map((level) =>
+        button(
+          h(
+            'span',
+            { className: 'st-perm-inner' },
+            permissionIcon(level, 15),
+            t(PERMISSION_LABEL[level]),
+          ),
+          () => void onChange(level),
+          {
+            key: level,
+            className: `st-btn st-perm-choice${permission === level ? ' st-perm-active' : ''}`,
+            disabled,
+            'aria-pressed': permission === level,
+          },
+        ),
+      ),
+    );
+  }
+
+  return {
+    button,
+    iconButton,
+    PermissionSwitch,
+    permissionIcon,
+    checkIcon,
+    Modal,
+    Status,
+    errorText,
+  };
 }

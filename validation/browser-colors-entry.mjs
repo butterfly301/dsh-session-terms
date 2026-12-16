@@ -5,7 +5,7 @@ import { createUiPrimitives } from '../src/client/common.mjs';
 import { createTermEditor } from '../src/client/editor.mjs';
 import { createManager } from '../src/client/manager.mjs';
 import { createDock } from '../src/client/dock.mjs';
-import locale from '../locale/zh.json';
+import locale from '../locale/zh.json' with { type: 'json' };
 import styles from '../src/client/styles.css';
 
 const h = React.createElement;

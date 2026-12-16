@@ -1,12 +1,6 @@
+import { normalized } from '../snapshot.mjs';
 import { createColorField } from './color-field.mjs';
 import { matches } from './interactions.mjs';
-import { normalized } from './state.mjs';
-
-const PERMISSION_LABEL = {
-  deny: 'permissionDeny',
-  ask: 'permissionAsk',
-  allow: 'permissionAllow',
-};
 
 /**
  * The left-nav management page: the global library plus every workspace library
@@ -15,7 +9,7 @@ const PERMISSION_LABEL = {
  */
 export function createSidebar({ React, ui }) {
   const { createElement: h, useEffect, useRef, useState } = React;
-  const { button, iconButton, permissionIcon, Modal, errorText } = ui;
+  const { button, iconButton, PermissionSwitch, Modal, errorText } = ui;
   const ColorField = createColorField(React);
 
   function Editor({
@@ -163,7 +157,7 @@ export function createSidebar({ React, ui }) {
     const [workspaces, setWorkspaces] = useState([]);
     const [selected, setSelected] = useState('global');
     const [data, setData] = useState(null);
-    const [revision, setRevision] = useState(0);
+    const latestRead = useRef(0);
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
@@ -173,34 +167,34 @@ export function createSidebar({ React, ui }) {
 
     const scope = selected === 'global' ? 'global' : 'project';
     const projectId = selected === 'global' ? undefined : selected;
-    const terms =
-      selected === 'global' ? (data?.global?.terms ?? []) : (data?.project?.terms ?? []);
-    const permission = selected === 'global' ? null : (data?.permission ?? 'deny');
+    const terms = data?.terms ?? [];
+    const revision = data?.revision;
+    const permission = data?.permission;
     const visible = terms.filter((term) => matches(term, query));
 
     async function loadList() {
       const result = await request(sessionId, 'listWorkspaces', {});
-      if (result?.ok) setWorkspaces(Array.isArray(result.workspaces) ? result.workspaces : []);
+      if (result?.ok) setWorkspaces(result.workspaces);
     }
 
     async function loadSelected({ silent = false } = {}) {
-      if (!silent) setLoading(true);
+      const read = ++latestRead.current;
+      if (!silent) {
+        setLoading(true);
+        setData(null);
+        setError(null);
+      }
       const result =
         selected === 'global'
           ? await request(sessionId, 'get', {})
           : await request(sessionId, 'getWorkspace', { projectId });
-      if (!silent) setLoading(false);
-      if (result?.ok) {
-        setData(selected === 'global' ? normalized(result.state) : result.state);
-        // A scoped write compares against the target library's own revision,
-        // not the aggregate snapshot revision.
-        setRevision(
-          selected === 'global'
-            ? (result.state?.global?.revision ?? 0)
-            : (result.state?.project?.revision ?? 0),
-        );
+      if (read !== latestRead.current) return;
+      setLoading(false);
+      if (result.ok) {
+        const state = selected === 'global' ? normalized(result.state) : result.state;
+        setData({ ...state[scope], permission: state.permission });
         setError(null);
-      } else if (!silent) setError({ code: result?.code ?? 'failed' });
+      } else if (!silent) setError({ code: result.code });
     }
 
     useEffect(() => {
@@ -229,13 +223,12 @@ export function createSidebar({ React, ui }) {
     }, [selected, sessionId, busy, editor]);
 
     async function refreshAll() {
-      await loadList();
-      await loadSelected({ silent: true });
+      await Promise.all([loadList(), loadSelected({ silent: true })]);
       onChanged?.();
     }
 
-    async function persist(action, payload, options = {}) {
-      if (busy) return false;
+    async function persist(action, payload) {
+      if (busy || !data) return false;
       setBusy(true);
       const result = await request(sessionId, action, {
         scope,
@@ -250,17 +243,6 @@ export function createSidebar({ React, ui }) {
       }
       setError({ code: result?.code ?? 'failed' });
       return false;
-    }
-
-    async function setPermission(level) {
-      if (busy || selected === 'global') return;
-      setBusy(true);
-      const result = await request(sessionId, 'setPermission', { projectId, permission: level });
-      setBusy(false);
-      if (result?.ok) {
-        await loadSelected({ silent: true });
-        onChanged?.();
-      } else setError({ code: result?.code ?? 'failed' });
     }
 
     async function confirmDelete() {
@@ -295,6 +277,7 @@ export function createSidebar({ React, ui }) {
           {
             type: 'button',
             className: `st-sidebar-item${selected === 'global' ? ' st-sidebar-active' : ''}`,
+            disabled: busy,
             onClick: () => setSelected('global'),
           },
           t('sidebarGlobal'),
@@ -308,6 +291,7 @@ export function createSidebar({ React, ui }) {
                   key: workspace.projectId,
                   type: 'button',
                   className: `st-sidebar-item${selected === workspace.projectId ? ' st-sidebar-active' : ''}`,
+                  disabled: busy,
                   onClick: () => setSelected(workspace.projectId),
                 },
                 h(
@@ -348,37 +332,22 @@ export function createSidebar({ React, ui }) {
               placeholder: t('search'),
               onChange: (event) => setQuery(event.target.value),
             }),
-            iconButton('add', t('add'), () => setEditor({}), { disabled: busy || loading }),
+            iconButton('add', t('add'), () => setEditor({}), {
+              disabled: busy || loading || !data,
+            }),
             button(t('clear'), () => setPendingDelete('clear'), {
               className: 'st-btn st-danger',
               disabled: busy || !terms.length,
             }),
           ),
         ),
-        selected === 'global'
-          ? null
-          : h(
-              'div',
-              { className: 'st-perm-row', role: 'group', 'aria-label': t('permissionBadge') },
-              h('span', { className: 'st-perm-caption' }, t('permissionBadge')),
-              ['deny', 'ask', 'allow'].map((level) =>
-                button(
-                  h(
-                    'span',
-                    { className: 'st-perm-inner' },
-                    permissionIcon(level, 15),
-                    t(PERMISSION_LABEL[level]),
-                  ),
-                  () => void setPermission(level),
-                  {
-                    key: level,
-                    className: `st-btn st-perm-choice${permission === level ? ' st-perm-active' : ''}`,
-                    disabled: busy || loading,
-                    'aria-pressed': permission === level,
-                  },
-                ),
-              ),
-            ),
+        selected !== 'global' &&
+          h(PermissionSwitch, {
+            permission,
+            disabled: busy || loading || !data,
+            onChange: (permission) => persist('setPermission', { permission }),
+            t,
+          }),
         error ? h('p', { className: 'st-error', role: 'alert' }, errorText(error, t)) : null,
         loading ? h('p', { className: 'st-muted' }, t('loading')) : null,
         h(

@@ -2,13 +2,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { createRequire } = require('node:module');
-
-const runtimeRoot =
-  process.env.DSH_VERIFY_MODULES ||
-  'D:/Program Files/DeepSeek Harness/resources/app.asar/dsh/node_modules/@deepseek-ai';
-const installedRequire = createRequire(path.join(runtimeRoot, 'dsh', 'package.json'));
-const load = (name) => import(pathToFileURL(installedRequire.resolve(`@deepseek-ai/${name}`)).href);
+const {
+  installedRequire,
+  splitSessions,
+  load,
+  installServices,
+  installLoop,
+  root: runtimeRoot,
+} = require('./host-services.cjs');
 const textOf = (message) =>
   message.content
     .filter((block) => block.type === 'text')
@@ -21,7 +22,7 @@ const results = [];
 async function main() {
   const { Context } = await load('cordis');
   const { LlmAdapter, createUserMessage, createSystemMessage } = await load('dsh-llm');
-  const { Session } = await load('dsh-session');
+  const { Session } = await load(splitSessions ? 'dsh-session-store' : 'dsh-session');
   const { installContextGate } = await import(
     pathToFileURL(path.join(__dirname, 'context-gate.mjs')).href
   );
@@ -32,23 +33,15 @@ async function main() {
     const errors = [],
       requests = [],
       commits = [];
-    let handle, gate;
+    let handle;
+    /** @type {{dispose:Function}} */
+    let gate;
     const controls = { prepare: undefined, response: undefined };
     const terms = [{ id: 'lighthouse', version: 1, name: '灯塔', note: '登录服务重构项目的代称' }];
     try {
       ctx.on('agent/error', (event) => errors.push(event.error));
       ctx.on('session/event', (session, event) => commits.push({ session: session.id, event }));
-      for (const name of [
-        'dsh-llm',
-        'dsh-session',
-        'dsh-session-projection',
-        'dsh-system-prompt',
-        'dsh-tools',
-        'dsh-agent',
-      ]) {
-        await ctx.plugin((await load(name)).default, name === 'dsh-system-prompt' ? {} : undefined);
-      }
-      await ctx.plugin(await load('dsh-tool-executor-native'));
+      await installServices(ctx);
       class Mock extends LlmAdapter {
         async prepareCall(provider, model, signal) {
           const call = await super.prepareCall(provider, model, signal);
@@ -76,7 +69,7 @@ async function main() {
         }
       }
       ctx.llm.registerAdapter(['terms-validation'], new Mock());
-      await ctx.plugin((await load('dsh-agent-loop')).default, { agents: [] });
+      await installLoop(ctx);
       handle = await ctx.agents.create({
         sessionId: `terms-validation-${++sequence}`,
         agentOptions: { provider: 'terms-validation', model: 'local' },
@@ -110,6 +103,18 @@ async function main() {
           },
         );
       }
+      async function restoreSession(events) {
+        const { id, header, inheritedEventCount } = agent.session;
+        if (!splitSessions) return Session.create(id, events, header, inheritedEventCount);
+        const { checkSessionLog } = await load('dsh-session');
+        const { ArraySessionData } = await load('dsh-session-data');
+        const log = checkSessionLog(id, header, events, inheritedEventCount, 'snapshot');
+        const data = new ArraySessionData(log, ctx.sessionData);
+        return Session.fromData(data, {
+          mode: 'restore',
+          projections: ctx.sessions.messageProjections,
+        });
+      }
       await run({
         ctx,
         agent,
@@ -122,7 +127,7 @@ async function main() {
         compact,
         createUserMessage,
         createSystemMessage,
-        Session,
+        restoreSession,
         defineTool: (await load('dsh-tools')).defineTool,
       });
       assert.equal(errors.length, 0, errors.map((error) => error.stack).join('\n'));
@@ -299,9 +304,10 @@ async function main() {
     const started = new Promise((resolve) => {
       entered = resolve;
     });
+    /** @type {()=>void} */
     let release;
     const wait = new Promise((resolve) => {
-      release = resolve;
+      release = () => resolve(undefined);
     });
     controls.prepare = async () => {
       entered();
@@ -317,15 +323,10 @@ async function main() {
     assert.equal(gate.state.appended, 0);
     assert.equal(requests.length, 0);
   });
-  await test('会话日志可重建相同模型消息', async ({ agent, send, Session }) => {
+  await test('会话日志可重建相同模型消息', async ({ agent, send, restoreSession }) => {
     await send('灯塔');
     const seed = agent.session.snapshotEvents(); // Explicitly permitted in tests.
-    const restored = Session.create(
-      agent.session.id,
-      seed,
-      agent.session.header,
-      agent.session.inheritedEventCount,
-    );
+    const restored = await restoreSession(seed);
     assert.deepEqual(restored.deriveMessages(), agent.session.deriveMessages());
   });
   await test('AI只读查询的完整结果可用于后续命中去重', async ({
@@ -531,7 +532,7 @@ async function main() {
     requests,
     send,
     createUserMessage,
-    Session,
+    restoreSession,
   }) => {
     const message = createUserMessage({
       source: { kind: 'fixture-context' },
@@ -545,12 +546,7 @@ async function main() {
     const request = await send('普通消息');
     assert(request.messages.some((entry) => entry.id === message.id));
     assert.equal(gate.state.appended, 0);
-    const restored = Session.create(
-      agent.session.id,
-      agent.session.snapshotEvents(),
-      agent.session.header,
-      agent.session.inheritedEventCount,
-    );
+    const restored = await restoreSession(agent.session.snapshotEvents());
     assert.deepEqual(restored.deriveMessages(), agent.session.deriveMessages());
   });
   await test('请求准备中的 inject 仅进入后续步骤，不能替代最终准入检查', async ({

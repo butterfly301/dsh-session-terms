@@ -20,21 +20,13 @@
   "files": [
     "/index.js",
     "/client.js",
-    "src/terms.mjs",
-    "src/identity.mjs",
-    "src/color.mjs",
-    "src/matching.mjs",
-    "src/context.mjs",
-    "src/i18n.mjs",
+    "src/*.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
     "README.en.md",
-    "LICENSE",
-    "src/scopes.mjs",
-    "src/repository.mjs",
-    "src/approval.mjs"
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -70,14 +62,19 @@
     "build": "node scripts/build.mjs",
     "prepack": "node scripts/build.mjs",
     "test": "node scripts/build.mjs && node --test --test-concurrency=1 validation/*.test.mjs",
-    "format": "prettier --write src index.js scripts validation locale package.json",
-    "format:check": "prettier --check src index.js scripts validation locale package.json"
+    "format": "prettier --write src index.js scripts validation locale types tsconfig*.json package.json",
+    "format:check": "prettier --check src index.js scripts validation locale types tsconfig*.json package.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.strict.json"
   },
   "devDependencies": {
+    "@types/jsdom": "21.1.7",
+    "@types/node": "24.19.5",
     "esbuild": "^0.25.12",
     "jsdom": "^26.1.0",
     "prettier": "^3.10.1",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
   }
 }

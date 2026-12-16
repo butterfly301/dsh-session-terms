@@ -1,4 +1,8 @@
-/** Match visible occurrences, preferring the longest term at overlapping positions. */
+/** Match visible occurrences, preferring the longest term at overlapping positions.
+ * @template {{id:string,name:string}} T
+ * @param {string} text
+ * @param {T[]} terms
+ */
 export function findTermOccurrences(text, terms) {
   const candidates = [];
   for (const term of terms) {
@@ -20,6 +24,7 @@ export function findTermOccurrences(text, terms) {
       a.start - b.start ||
       a.term.id.localeCompare(b.term.id),
   );
+  /** @type {typeof candidates} */
   const selected = [];
   for (const candidate of candidates) {
     if (selected.some((hit) => candidate.start < hit.end && hit.start < candidate.end)) continue;

@@ -1,3 +1,4 @@
+import { sessionWire } from './session-wire.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { React, mount, click, input, button } from './dom.mjs';
@@ -13,12 +14,12 @@ async function fixture() {
   const calls = [];
   let fail = false;
   const store = createTermsStore('test', async (_session, action, payload) => {
-    if (action === 'get') return { ok: true, state: structuredClone(backend) };
+    if (action === 'get') return { ok: true, state: sessionWire(backend) };
     calls.push({ action, payload });
     if (fail) return { ok: false, code: 'transport' };
     try {
       backend = changeState(backend, action, payload);
-      return { ok: true, state: structuredClone(backend) };
+      return { ok: true, state: sessionWire(backend) };
     } catch (error) {
       return { ok: false, code: error.code };
     }

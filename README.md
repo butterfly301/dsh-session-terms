@@ -90,6 +90,7 @@ DSH 左侧栏新增「术语库」入口，打开整页管理视图。这里可�
 
 ```bash
 npm ci --legacy-peer-deps
+npm run typecheck
 npm test
 npm run format:check
 ```

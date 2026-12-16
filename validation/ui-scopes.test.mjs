@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { act } from 'react';
-import { React, mount } from './dom.mjs';
+import { React, mount, click, html } from './dom.mjs';
+import { wireState } from '../src/snapshot.mjs';
 import { createScopedTermsRepository } from '../src/repository.mjs';
 import { createTermsStore } from '../src/client/state.mjs';
 import { createUiPrimitives } from '../src/client/common.mjs';
@@ -42,6 +43,7 @@ function setupHarness(initialProjectId = 'ws-1') {
     projects: fakeTable(),
     globals: fakeTable(),
     settings: fakeTable(),
+    moves: fakeTable(),
   };
   const repository = createScopedTermsRepository(tables);
   const context = { sessionKey: 'lineage:ui', projectId: initialProjectId };
@@ -52,7 +54,8 @@ function setupHarness(initialProjectId = 'ws-1') {
   const calls = [];
   const request = async (_sessionId, action, payload = {}) => {
     calls.push({ action, payload });
-    if (action === 'probe') return { ok: true, revision: repository.revision(context) };
+    if (action === 'probe')
+      return { ok: true, revision: repository.revision(context), projectId: context.projectId };
     if (action === 'listWorkspaces') {
       return {
         ok: true,
@@ -67,7 +70,10 @@ function setupHarness(initialProjectId = 'ws-1') {
       };
     }
     try {
-      return await repository.call(context, action, payload);
+      const result = await repository.call(context, action, payload);
+      if (action !== 'getWorkspace')
+        result.state = { ...wireState(result.state), pendingApprovals: [] };
+      return result;
     } catch (error) {
       return { ok: false, code: error.code ?? 'failed' };
     }
@@ -169,9 +175,7 @@ test('Manager 单层标签页正确显示来源、覆盖标记、支持编辑删
 
   const tabs = [...mounted.container.querySelectorAll('[role="tab"]')];
   const globalTab = tabs.find((tab) => tab.textContent === zh.ui.tabGlobal);
-  await act(async () => {
-    globalTab.click();
-  });
+  await click(globalTab);
   let rows = [...mounted.container.querySelectorAll('.st-row')];
   assert.equal(rows.length, 2);
   // A single-layer tab already names the layer, so rows do not repeat it.
@@ -186,9 +190,7 @@ test('Manager 单层标签页正确显示来源、覆盖标记、支持编辑删
 
   // The mixed 全部 view labels each row's source layer.
   const allTab = tabs.find((tab) => tab.textContent === zh.ui.tabAll);
-  await act(async () => {
-    allTab.click();
-  });
+  await click(allTab);
   rows = [...mounted.container.querySelectorAll('.st-row')];
   assert.equal(rows.length, 3);
   assert.deepEqual(
@@ -201,24 +203,16 @@ test('Manager 单层标签页正确显示来源、覆盖标记、支持编辑删
     rows.map((row) => row.querySelector('.st-row-scope')?.textContent ?? null),
     [null, null, null],
   );
-  await act(async () => {
-    globalTab.click();
-  });
+  await click(globalTab);
   rows = [...mounted.container.querySelectorAll('.st-row')];
 
   // Edit button opens editor with global term.
-  await act(async () => {
-    rows[1].querySelector('button[aria-label*="编辑"]').click();
-  });
+  await click(rows[1].querySelector('button[aria-label*="编辑"]'));
   assert.equal(mounted.container.querySelectorAll('dialog').length, 2);
-  await act(async () => {
-    mounted.container.querySelectorAll('dialog')[1].querySelector('button').click();
-  });
+  await click(mounted.container.querySelectorAll('dialog')[1].querySelector('button'));
 
   // Delete button removes global term.
-  await act(async () => {
-    rows[1].querySelector('button[aria-label*="删除"]').click();
-  });
+  await click(rows[1].querySelector('button[aria-label*="删除"]'));
   await flush();
   assert.equal(repository.snapshot(context).global.terms.length, 1);
 
@@ -226,9 +220,7 @@ test('Manager 单层标签页正确显示来源、覆盖标记、支持编辑删
   const clearBtn = [...mounted.container.querySelectorAll('button')].find(
     (btn) => btn.textContent === zh.ui.clear,
   );
-  await act(async () => {
-    clearBtn.click();
-  });
+  await click(clearBtn);
   assert.equal(
     mounted.container.querySelector('.st-approval-impact')?.textContent,
     zh.ui.impactGlobal,
@@ -267,7 +259,10 @@ test('Editor 跨层迁移同名冲突保留草稿并提示错误；收录底层�
       .querySelector('dialog form')
       .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   });
-  assert.equal(mounted.container.querySelector('dialog textarea')?.value, 's-note');
+  assert.equal(
+    mounted.container.querySelector('dialog')?.querySelector('textarea')?.value,
+    's-note',
+  );
   assert.equal(store.getSnapshot().error?.code, 'duplicate-name');
 
   // Collect lower term -> Edit original opens the flat global term intact.
@@ -277,9 +272,7 @@ test('Editor 跨层迁移同名冲突保留草稿并提示错误；收录底层�
   const editOriginalBtn = [...mounted.container.querySelectorAll('button')].find(
     (btn) => btn.textContent === zh.ui.editOriginal,
   );
-  await act(async () => {
-    editOriginalBtn.click();
-  });
+  await click(editOriginalBtn);
   assert.equal(store.getSnapshot().editorRequest?.term?.name, 'OnlyGlobal');
   assert.equal(store.getSnapshot().editorRequest?.term?.note, 'g2');
   assert.equal(store.getSnapshot().editorRequest?.term?.scope, 'global');
@@ -297,25 +290,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
   const mounted = await mount(
     React.createElement(Sidebar, {
       sessionId: 's1',
-      request: async (id, action, payload) => {
-        if (action !== 'get') return request(id, action, payload);
-        // Host sends layer revisions and a single aggregate term list.
-        const { revision, expanded, permission, projectId, all, session, project, global } =
-          repository.snapshot(context);
-        return {
-          ok: true,
-          state: {
-            revision,
-            expanded,
-            permission,
-            projectId,
-            all,
-            session: { revision: session.revision },
-            project: { revision: project.revision },
-            global: { revision: global.revision },
-          },
-        };
-      },
+      request,
       onChanged: () => {
         changed += 1;
       },
@@ -327,9 +302,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
   assert.equal(mounted.container.querySelectorAll('.st-row').length, 2);
   // Reorder global terms.
   const upBtn = mounted.container.querySelectorAll('.st-row button[aria-label*="↓"]')[0];
-  await act(async () => {
-    upBtn.click();
-  });
+  await click(upBtn);
   await flush();
   assert.deepEqual(
     repository.snapshot(context).global.terms.map((term) => term.name),
@@ -338,9 +311,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
 
   // Move G1 from global to ws-2 via Sidebar Editor.
   const editBtns = mounted.container.querySelectorAll(`.st-row button[title="${zh.ui.edit}"]`);
-  await act(async () => {
-    editBtns[1].click();
-  });
+  await click(editBtns[1]);
   const select = mounted.container.querySelector('dialog select.st-select');
   await act(async () => {
     Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(
@@ -367,9 +338,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
 
   // Single-term delete on Global shows global impact warning and deletes G2.
   const delBtn = mounted.container.querySelector(`.st-row button[title="${zh.ui.remove}"]`);
-  await act(async () => {
-    delBtn.click();
-  });
+  await click(delBtn);
   assert.equal(
     mounted.container.querySelector('.st-approval-impact')?.textContent,
     zh.ui.impactGlobal,
@@ -377,9 +346,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
   const confirmBtn = [...mounted.container.querySelectorAll('button')].find(
     (btn) => btn.textContent === zh.ui.confirmDelete,
   );
-  await act(async () => {
-    confirmBtn.click();
-  });
+  await click(confirmBtn);
   await flush();
   assert.equal(repository.snapshot(context).global.terms.length, 0);
 
@@ -455,16 +422,14 @@ test('ApprovalList 渲染颜色、支持全选切换且提交期间禁用按钮'
     },
   ];
   const mounted = await mount(React.createElement(ApprovalList, { approvals, store, t }));
-  const names = [...mounted.container.querySelectorAll('.st-approval-name')];
-  assert.equal(names[0].style.color, 'rgb(17, 34, 51)');
+  const firstName = html(mounted.container, '.st-approval-name');
+  assert.equal(firstName.style.color, 'rgb(17, 34, 51)');
 
   const toggleAll = [...mounted.container.querySelectorAll('button')].find(
     (btn) => btn.textContent === zh.ui.deselectAll,
   );
   assert.ok(toggleAll);
-  await act(async () => {
-    toggleAll.click();
-  });
+  await click(toggleAll);
   const approveBtn = [...mounted.container.querySelectorAll('button')].find(
     (btn) => btn.textContent === zh.ui.approvalApprove,
   );
@@ -475,13 +440,73 @@ test('ApprovalList 渲染颜色、支持全选切换且提交期间禁用按钮'
       .find((btn) => btn.textContent === zh.ui.approvalSelectAll)
       .click();
   });
-  await act(async () => {
-    approveBtn.click();
-  });
+  await click(approveBtn);
   assert.equal(approveBtn.disabled, true);
   await act(async () => {
     resolveCall();
   });
 
   await mounted.unmount();
+});
+
+test('project change at equal revision refreshes the terms and invalidates project undo', async () => {
+  const { repository, context, store } = setupHarness();
+  const { state } = await repository.call(context, 'create', { scope: 'project', name: 'A' });
+  await store.load();
+  await store.mutate('delete', { scope: 'project', id: state.project.terms[0].id });
+  const undo = store.getSnapshot().undo;
+  assert.equal(undo.projectId, 'ws-1');
+  context.projectId = 'ws-2';
+  await repository.call(context, 'createMany', {
+    scope: 'project',
+    items: [{ name: 'B' }, { name: 'C' }],
+  });
+  assert.equal(repository.revision(context), store.getSnapshot().data.revision);
+  await store.poll(true);
+  assert.equal(store.getSnapshot().undo, null);
+  assert.equal(await store.mutate('restore', undo), false);
+  assert.deepEqual(
+    store.getSnapshot().data.project.terms.map((t) => t.name),
+    ['B', 'C'],
+  );
+  store.dispose();
+});
+
+test('sidebar discards a late response after switching projects', async () => {
+  const { t, repository, context, request, store, Sidebar } = setupHarness();
+  await repository.call(context, 'create', {
+    scope: 'project',
+    projectId: 'ws-1',
+    name: 'FirstOnly',
+  });
+  await repository.call(context, 'create', {
+    scope: 'project',
+    projectId: 'ws-2',
+    name: 'SecondOnly',
+  });
+  const slow = Promise.withResolvers();
+  const mounted = await mount(
+    React.createElement(Sidebar, {
+      sessionId: 's1',
+      t,
+      request: (id, action, payload) =>
+        action === 'getWorkspace' && payload.projectId === 'ws-1'
+          ? slow.promise
+          : request(id, action, payload),
+    }),
+  );
+  try {
+    await flush();
+    const [, first, second] = mounted.container.querySelectorAll('.st-sidebar-item');
+    await click(first);
+    await click(second);
+    await act(async () => slow.resolve(await request('s1', 'getWorkspace', { projectId: 'ws-1' })));
+    await flush();
+    const list = mounted.container.querySelector('.st-list').textContent;
+    assert.match(list, /SecondOnly/);
+    assert.doesNotMatch(list, /FirstOnly/);
+  } finally {
+    await mounted.unmount();
+    store.dispose();
+  }
 });

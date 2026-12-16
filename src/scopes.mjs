@@ -11,14 +11,16 @@
  * arrays and receive plain term arrays back.
  */
 
+/** @typedef {'session'|'project'|'global'} Scope */
+/** @type {Scope[]} */
 export const SCOPES = ['session', 'project', 'global'];
-export const SCOPE_RANK = { session: 0, project: 1, global: 2 };
 
 /**
  * @typedef {{ id: string, name: string, note: string, color?: string | null, version: number, order: number }} Term
- * @typedef {{ term: Term, scope: 'session' | 'project' | 'global', shadowedBy: 'session' | 'project' | null }} ScopedTerm
+ * @typedef {{ term: Term, scope: Scope, shadowedBy: Scope | null }} ScopedTerm
  */
 
+/** @param {Term} a @param {Term} b */
 function byOrder(a, b) {
   return a.order - b.order || a.name.localeCompare(b.name);
 }
@@ -42,45 +44,22 @@ export function resolveScopedTerms({ sessionTerms, projectTerms, globalTerms } =
     global: [...(globalTerms ?? [])].sort(byOrder),
   };
 
+  /** @type {Map<string,Scope>} */
   const winners = new Map();
+  /** @type {Record<Scope, ScopedTerm[]>} */
   const groups = { session: [], project: [], global: [] };
   const effective = [];
+  const all = [];
   for (const scope of SCOPES) {
     for (const term of layers[scope]) {
-      const entry = { term, scope, shadowedBy: null };
-      const existing = winners.get(term.name);
-      if (existing !== undefined) continue;
-      winners.set(term.name, entry);
+      const shadowedBy = winners.get(term.name) ?? null;
+      const entry = { term, scope, shadowedBy };
+      all.push(entry);
+      if (shadowedBy) continue;
+      winners.set(term.name, scope);
       groups[scope].push(entry);
       effective.push(entry);
     }
   }
-
-  // The complete list keeps shadowed terms too, with the higher scope that owns
-  // the name. A session term can never be shadowed.
-  const all = [];
-  for (const scope of SCOPES) {
-    for (const term of layers[scope]) {
-      let shadowedBy = null;
-      if (scope === 'project' && winners.get(term.name)?.scope === 'session')
-        shadowedBy = 'session';
-      if (scope === 'global') {
-        const winner = winners.get(term.name)?.scope;
-        if (winner === 'session') shadowedBy = 'session';
-        else if (winner === 'project') shadowedBy = 'project';
-      }
-      all.push({ term, scope, shadowedBy });
-    }
-  }
-
   return { effective, groups, all };
-}
-
-/**
- * Reduce a scoped view back to plain terms, dropping the wrapping metadata.
- * @param {{ term: Term }[]} entries
- * @returns {Term[]}
- */
-export function termsOf(entries) {
-  return entries.map((entry) => ({ ...entry.term }));
 }

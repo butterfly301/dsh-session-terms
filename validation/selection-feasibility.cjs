@@ -6,14 +6,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const root =
-  process.env.DSH_VERIFY_MODULES ||
-  'D:/Program Files/DeepSeek Harness/resources/app.asar/dsh/node_modules/@deepseek-ai';
+const { root } = require('./host-services.cjs');
 
 async function main() {
   const { React, mount, click, button } = await import('./dom.mjs');
   const file = path.join(root, 'dsh-message-quotes/lib/client.js');
   assert(fs.statSync(file).size < 256 * 1024, 'Installed quote module read must remain bounded');
+  /** @type {ClientDeclaration} */
   let declaration;
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
     window: {
@@ -25,7 +24,10 @@ async function main() {
     },
   });
   const plugin = declaration.factory((name) => {
-    if (name === '@deepseek-ai/dsh-client-ui-primitives')
+    if (
+      name === '@deepseek-ai/dsh-client-ui-primitives/client' ||
+      name === '@deepseek-ai/dsh-client-ui-primitives'
+    )
       return new Proxy(
         {},
         {
@@ -36,7 +38,9 @@ async function main() {
       );
     return require(name);
   });
-  let interaction, Action, snapshot;
+  /** @type {{id:string,onInteraction:Function}} */
+  let interaction;
+  let Action, snapshot;
   let available = true;
   plugin.apply({
     effect(setup) {
@@ -105,6 +109,7 @@ async function main() {
         },
         clearSelection: () => calls.push(['clearSelection']),
         dismiss: () => calls.push(['dismiss']),
+        renderSlot: () => null, // No secondary selection actions in this isolated quote test.
         t: (key) => key,
       }),
     );

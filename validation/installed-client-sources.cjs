@@ -8,12 +8,7 @@ const { createRequire } = require('node:module');
 const { transformSync } = require('esbuild');
 
 function installedClientSources() {
-  const modules =
-    process.env.DSH_VERIFY_MODULES ||
-    path.dirname(
-      process.env.DSH_INSTALL_DIR ||
-        'D:/Program Files/DeepSeek Harness/resources/app.asar/dsh/node_modules/@deepseek-ai/dsh',
-    );
+  const { root: modules } = require('./host-services.cjs');
   const anchor = createRequire(path.join(modules, 'dsh/package.json'));
   const cache = new Map();
   const errors = [];

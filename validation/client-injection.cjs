@@ -10,6 +10,7 @@ const { installedClientSources } = require('./installed-client-sources.cjs');
 const { selected, loadClient, declaredSlot } = require('./selection-slot-feasibility.cjs');
 
 async function main() {
+  const { sessionWire } = await import('./session-wire.mjs');
   const installed = installedClientSources();
   const cordis = installed.runtime('@deepseek-ai/cordis');
   const { ConversationEventRegistry } = installed.load(
@@ -50,6 +51,7 @@ async function main() {
     ['fresh-memory-build', fresh],
   ];
   for (const [label, source] of bundles) {
+    /** @type {ClientDeclaration} */
     let declaration;
     window.__ModuleLoader__ = {
       load(value) {
@@ -81,6 +83,7 @@ async function main() {
     };
     const sessionContext = {};
     const data = changeState(emptyState(), 'create', { name: 'Inserted term', note: '' });
+    /** @type {{entries():Array<{kind:string}>;register:Function}} */
     let registry;
     let mounted;
     try {
@@ -99,7 +102,10 @@ async function main() {
               return {
                 ok: true,
                 value: {
-                  result: { kind: 'success', text: JSON.stringify({ ok: true, state: data }) },
+                  result: {
+                    kind: 'success',
+                    text: JSON.stringify({ ok: true, state: sessionWire(data) }),
+                  },
                 },
               };
             },

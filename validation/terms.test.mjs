@@ -1,10 +1,19 @@
+import { createScopedTermsRepository } from '../src/repository.mjs';
+function repositoryFor(sessions) {
+  return createScopedTermsRepository({
+    sessions,
+    projects: new Map(),
+    globals: new Map(),
+    settings: new Map(),
+    moves: new Map(),
+  });
+}
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   matchTerms,
   changeState,
   emptyState,
-  createTermsRepository,
   renderContext,
   renderTerm,
   TermsError,
@@ -57,23 +66,23 @@ test('term colors default to null, normalize hex, preserve omitted updates, and 
 test('legacy stored terms without color load, edit, and restore without migration', async () => {
   const legacy = { revision: 1, expanded: false, terms: [term('old', 'legacy')] };
   const records = new Map([[Buffer.from('legacy').toString('base64url'), legacy]]);
-  const repository = createTermsRepository({
+  const repository = repositoryFor({
     get: (key) => records.get(key),
     async put(key, value) {
       records.set(key, structuredClone(value));
     },
   });
-  assert.deepEqual((await repository.call('legacy', 'get')).state, legacy);
+  assert.deepEqual(repository.snapshot({ sessionKey: 'legacy' }).session.terms, legacy.terms);
   const unchanged = changeState(legacy, 'update', { ...legacy.terms[0], color: null });
   assert.equal(unchanged, legacy);
-  const edited = await repository.call('legacy', 'update', {
+  const edited = await repository.call({ sessionKey: 'legacy' }, 'update', {
     id: 'old',
     name: 'legacy',
     note: 'edited',
     expectedVersion: 1,
   });
-  assert.equal(edited.state.terms[0].version, 2);
-  assert.equal(Object.hasOwn(edited.state.terms[0], 'color'), false);
+  assert.equal(edited.state.session.terms[0].version, 2);
+  assert.equal(Object.hasOwn(edited.state.session.terms[0], 'color'), false);
   const restored = changeState(emptyState(), 'restore', { term: legacy.terms[0] });
   assert.deepEqual(restored.terms, legacy.terms);
 });
@@ -129,35 +138,41 @@ test('invalid colors and CSS injection are rejected atomically on create, update
 test('concurrent color-only edits use term version CAS without changing AI output', async () => {
   const records = new Map();
   let writes = 0;
-  const repository = createTermsRepository({
+  const repository = repositoryFor({
     get: (key) => records.get(key),
     async put(key, value) {
       writes++;
       records.set(key, structuredClone(value));
     },
   });
-  const created = (await repository.call('cas', 'create', { name: 'A', note: 'context' })).state;
-  const entry = created.terms[0];
+  const created = (
+    await repository.call({ sessionKey: 'cas' }, 'create', { name: 'A', note: 'context' })
+  ).state;
+  const entry = created.session.terms[0];
   const results = await Promise.allSettled(
     ['#112233', '#445566'].map((color) =>
-      repository.call('cas', 'update', { ...entry, color, expectedVersion: entry.version }),
+      repository.call({ sessionKey: 'cas' }, 'update', {
+        ...entry,
+        color,
+        expectedVersion: entry.version,
+      }),
     ),
   );
   assert.equal(results[0].status, 'fulfilled');
   assert.equal(results[1].status, 'rejected');
   assert.equal(results[1].reason.code, 'conflict');
-  const updated = repository.get('cas');
-  assert.equal(updated.terms[0].version, entry.version + 1);
+  const updated = repository.snapshot({ sessionKey: 'cas' });
+  assert.equal(updated.session.terms[0].version, entry.version + 1);
   assert.equal(updated.revision, created.revision + 1);
-  assert.equal(updated.terms[0].color, '#112233');
-  assert.equal(renderTerm(updated.terms[0]), renderTerm(entry));
-  assert.deepEqual(JSON.parse(renderTerm(updated.terms[0])), {
+  assert.equal(updated.session.terms[0].color, '#112233');
+  assert.equal(renderTerm(updated.session.terms[0]), renderTerm(entry));
+  assert.deepEqual(JSON.parse(renderTerm(updated.session.terms[0])), {
     id: entry.id,
     name: 'A',
     note: 'context',
   });
-  await repository.call('cas', 'update', {
-    ...updated.terms[0],
+  await repository.call({ sessionKey: 'cas' }, 'update', {
+    ...updated.session.terms[0],
     color: '#112233',
     expectedVersion: 2,
   });
@@ -190,7 +205,7 @@ test('名称唯一，修正空白，备注和名称变更更新版本', () => {
   assert.equal(created.terms[0].name, '灯塔');
   assert.throws(
     () => changeState(created, 'create', { name: '灯塔' }),
-    (error) => error.code === 'duplicate-name',
+    (error) => error instanceof TermsError && error.code === 'duplicate-name',
   );
   const updated = changeState(created, 'update', {
     id: created.terms[0].id,
@@ -258,11 +273,11 @@ test('删除与撤销保留原词条身份，非法排序及冲突拒绝', () =>
   assert.deepEqual(restored.terms, second.terms);
   assert.throws(
     () => changeState(restored, 'reorder', { ids: [restored.terms[0].id, restored.terms[0].id] }),
-    (error) => error.code === 'invalid-order',
+    (error) => error instanceof TermsError && error.code === 'invalid-order',
   );
   assert.throws(
     () => changeState(restored, 'clear', { expectedRevision: 0 }),
-    (error) => error.code === 'conflict',
+    (error) => error instanceof TermsError && error.code === 'conflict',
   );
 });
 
@@ -299,7 +314,7 @@ test('批量删除保存失败时不会部分删除，重试只写入一次', as
   const records = new Map();
   let fail = false;
   let writes = 0;
-  const repository = createTermsRepository({
+  const repository = repositoryFor({
     get: (key) => records.get(key),
     async put(key, value) {
       if (fail) throw Error('disk unavailable');
@@ -307,20 +322,27 @@ test('批量删除保存失败时不会部分删除，重试只写入一次', as
       records.set(key, structuredClone(value));
     },
   });
-  for (const name of ['A', 'B', 'C']) await repository.call('test', 'create', { name });
-  const before = repository.get('test');
-  const ids = before.terms.slice(0, 2).map((term) => term.id);
+  for (const name of ['A', 'B', 'C'])
+    await repository.call({ sessionKey: 'test' }, 'create', { name });
+  const before = repository.snapshot({ sessionKey: 'test' });
+  const ids = before.session.terms.slice(0, 2).map((term) => term.id);
   fail = true;
   await assert.rejects(
-    repository.call('test', 'deleteMany', { ids, expectedRevision: before.revision }),
+    repository.call({ sessionKey: 'test' }, 'deleteMany', {
+      ids,
+      expectedRevision: before.revision,
+    }),
     /disk unavailable/,
   );
-  assert.deepEqual(repository.get('test'), before);
+  assert.deepEqual(repository.snapshot({ sessionKey: 'test' }), before);
   fail = false;
-  await repository.call('test', 'deleteMany', { ids, expectedRevision: before.revision });
+  await repository.call({ sessionKey: 'test' }, 'deleteMany', {
+    ids,
+    expectedRevision: before.revision,
+  });
   assert.equal(writes, 4);
   assert.deepEqual(
-    repository.get('test').terms.map((term) => term.name),
+    repository.snapshot({ sessionKey: 'test' }).session.terms.map((term) => term.name),
     ['C'],
   );
 });
@@ -328,7 +350,7 @@ test('批量删除保存失败时不会部分删除，重试只写入一次', as
 test('并发新增不丢失，写入失败不发布状态，会话相互隔离', async () => {
   const records = new Map();
   let fail = false;
-  const repository = createTermsRepository({
+  const repository = repositoryFor({
     get: (id) => records.get(id),
     async put(id, state) {
       await Promise.resolve();
@@ -337,17 +359,17 @@ test('并发新增不丢失，写入失败不发布状态，会话相互隔离',
     },
   });
   await Promise.all([
-    repository.call('A', 'create', { name: '灯塔' }),
-    repository.call('A', 'create', { name: '灰盒' }),
+    repository.call({ sessionKey: 'A' }, 'create', { name: '灯塔' }),
+    repository.call({ sessionKey: 'A' }, 'create', { name: '灰盒' }),
   ]);
-  assert.equal(repository.get('A').terms.length, 2);
-  assert.equal(repository.get('B').terms.length, 0);
-  const copy = repository.get('A');
-  copy.terms.length = 0;
-  assert.equal(repository.get('A').terms.length, 2);
+  assert.equal(repository.snapshot({ sessionKey: 'A' }).session.terms.length, 2);
+  assert.equal(repository.snapshot({ sessionKey: 'B' }).session.terms.length, 0);
+  const copy = repository.snapshot({ sessionKey: 'A' });
+  copy.session.terms.length = 0;
+  assert.equal(repository.snapshot({ sessionKey: 'A' }).session.terms.length, 2);
   fail = true;
-  await assert.rejects(repository.call('A', 'clear'), /disk unavailable/);
-  assert.equal(repository.get('A').terms.length, 2);
+  await assert.rejects(repository.call({ sessionKey: 'A' }, 'clear'), /disk unavailable/);
+  assert.equal(repository.snapshot({ sessionKey: 'A' }).session.terms.length, 2);
 });
 
 test('提供的上下文是名称加备注的紧凑文本，不含标识或 JSON 包装', () => {
