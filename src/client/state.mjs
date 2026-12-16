@@ -88,7 +88,7 @@ const bare = (term) => {
  * list arrives sorted, and a trimmed payload re-derives the effective, group and
  * per-layer lists from `groups` and `all`.
  */
-function normalized(state) {
+export function normalized(state) {
   if (!state.session) {
     // Legacy single-library payload: the whole list is the session layer.
     const terms = sorted(state.terms);

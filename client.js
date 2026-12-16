@@ -2895,7 +2895,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         const result = selected === "global" ? await request(sessionId, "get", {}) : await request(sessionId, "getWorkspace", { projectId });
         if (!silent) setLoading(false);
         if (result?.ok) {
-          setData(result.state);
+          setData(selected === "global" ? normalized(result.state) : result.state);
           setRevision(
             selected === "global" ? result.state?.global?.revision ?? 0 : result.state?.project?.revision ?? 0
           );

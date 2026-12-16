@@ -297,7 +297,25 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
   const mounted = await mount(
     React.createElement(Sidebar, {
       sessionId: 's1',
-      request,
+      request: async (id, action, payload) => {
+        if (action !== 'get') return request(id, action, payload);
+        // Host sends layer revisions and a single aggregate term list.
+        const { revision, expanded, permission, projectId, all, session, project, global } =
+          repository.snapshot(context);
+        return {
+          ok: true,
+          state: {
+            revision,
+            expanded,
+            permission,
+            projectId,
+            all,
+            session: { revision: session.revision },
+            project: { revision: project.revision },
+            global: { revision: global.revision },
+          },
+        };
+      },
       onChanged: () => {
         changed += 1;
       },
@@ -306,6 +324,7 @@ test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影
   );
   await flush();
 
+  assert.equal(mounted.container.querySelectorAll('.st-row').length, 2);
   // Reorder global terms.
   const upBtn = mounted.container.querySelectorAll('.st-row button[aria-label*="↓"]')[0];
   await act(async () => {

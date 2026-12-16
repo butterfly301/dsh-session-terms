@@ -1,5 +1,6 @@
 import { createColorField } from './color-field.mjs';
 import { matches } from './interactions.mjs';
+import { normalized } from './state.mjs';
 
 const PERMISSION_LABEL = {
   deny: 'permissionDeny',
@@ -190,7 +191,7 @@ export function createSidebar({ React, ui }) {
           : await request(sessionId, 'getWorkspace', { projectId });
       if (!silent) setLoading(false);
       if (result?.ok) {
-        setData(result.state);
+        setData(selected === 'global' ? normalized(result.state) : result.state);
         // A scoped write compares against the target library's own revision,
         // not the aggregate snapshot revision.
         setRevision(
