@@ -12,6 +12,16 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { TermsError } from './terms.mjs';
+
+function validSelection(items, indexes) {
+  if (indexes === undefined) return true;
+  return (
+    items &&
+    Array.isArray(indexes) &&
+    indexes.every((index) => Number.isInteger(index) && index >= 0 && index < items.length)
+  );
+}
 
 export function createApprovalQueue() {
   const pending = new Map();
@@ -19,21 +29,21 @@ export function createApprovalQueue() {
   return {
     /**
      * Park one write request until the user decides.
+     * @param {string} sessionId
      * @param {object} descriptor - the rendered card payload.
      * @param {AbortSignal} [signal] - the tool call's cancellation signal.
      * @returns {Promise<{ decision: 'approve' | 'reject', reason?: string, selectedIndexes?: number[] }>}
      */
-    request(descriptor, signal) {
+    request(sessionId, descriptor, signal) {
       if (signal?.aborted) return Promise.reject(new ApprovalCancelled());
-      const approvalId = descriptor.approvalId ?? randomUUID();
+      const approvalId = randomUUID();
       let finish;
       const done = new Promise((resolveDone) => {
         finish = resolveDone;
       });
       return new Promise((resolve, reject) => {
         const entry = {
-          approvalId,
-          sessionKey: descriptor.sessionKey,
+          sessionId,
           descriptor: { ...descriptor, approvalId },
           done,
           finish,
@@ -56,17 +66,19 @@ export function createApprovalQueue() {
     },
     /**
      * Answer one pending card.
+     * @param {string} sessionId
      * @param {{ approvalId: string, decision: 'approve' | 'reject', selectedIndexes?: number[], reason?: string }} payload
      */
-    async resolve(payload) {
+    async resolve(sessionId, payload) {
       const entry = pending.get(payload?.approvalId);
-      if (!entry) throw new ApprovalUnknown(payload?.approvalId);
-      if (payload.decision === 'approve') {
+      if (!entry || entry.sessionId !== sessionId) throw new ApprovalUnknown(payload?.approvalId);
+      const { decision, selectedIndexes, reason } = payload;
+      if (decision === 'approve') {
+        if (!validSelection(entry.descriptor.items, selectedIndexes))
+          throw new TermsError('invalid-request');
         entry.settle({
-          decision: 'approve',
-          selectedIndexes: Array.isArray(payload.selectedIndexes)
-            ? payload.selectedIndexes
-            : undefined,
+          decision,
+          selectedIndexes,
           complete: entry.finish,
         });
         let timer;
@@ -80,19 +92,18 @@ export function createApprovalQueue() {
         clearTimeout(timer);
         if (failure) throw failure;
       } else {
+        if (decision !== 'reject' || (reason !== undefined && typeof reason !== 'string'))
+          throw new TermsError('invalid-request');
         entry.finish();
-        entry.settle({ decision: 'reject', reason: payload.reason ?? '' });
+        entry.settle({ decision: 'reject', reason: reason ?? '' });
       }
       return true;
     },
     /** Cards waiting for one conversation, rendered in the aggregate snapshot. */
-    listFor(sessionKey) {
+    listFor(sessionId) {
       return [...pending.values()]
-        .filter((entry) => entry.sessionKey === sessionKey)
+        .filter((entry) => entry.sessionId === sessionId)
         .map((entry) => entry.descriptor);
-    },
-    has(sessionKey) {
-      return [...pending.values()].some((entry) => entry.sessionKey === sessionKey);
     },
     dispose() {
       for (const entry of [...pending.values()]) entry.fail(new ApprovalCancelled());

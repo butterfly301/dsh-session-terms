@@ -86,7 +86,7 @@
       for (const listener of listeners) listener();
     };
     function accepts(result, previous) {
-      return result?.ok === true && validData(result.state) && acceptableRevision(previous, result.state);
+      return result?.ok === true && validData(result.state) && Array.isArray(result.state.pendingApprovals) && acceptableRevision(previous, result.state);
     }
     const call = async (action, payload) => {
       try {
@@ -154,7 +154,7 @@
       },
       load: () => load(),
       /**
-       * Ask the host for the library revision only. A changed revision pulls the
+       * Probe the library and approval queue. Any change pulls the
        * full snapshot; an unchanged one costs one small reply.
        * @param {boolean} [force] - probe now even when the backoff window is open.
        */
@@ -166,11 +166,13 @@
             if (!force && Date.now() < nextProbeAt) return false;
             const result = await call("probe", {});
             if (!alive || writing || !snapshot.data) return false;
-            if (result?.ok !== true || !Number.isSafeInteger(result.revision)) {
+            if (result?.ok !== true || !Number.isSafeInteger(result.revision) || !Array.isArray(result.approvalIds)) {
               nextProbeAt = Date.now() + PROBE_BASE;
               return false;
             }
-            if (result.projectId !== snapshot.data.projectId || result.revision !== snapshot.data.revision) {
+            if (result.projectId !== snapshot.data.projectId || result.revision !== snapshot.data.revision || result.approvalIds.length !== snapshot.data.pendingApprovals.length || result.approvalIds.some(
+              (id, index) => id !== snapshot.data.pendingApprovals[index].approvalId
+            )) {
               resetProbe();
               return await load(false, true, true);
             }
@@ -1533,13 +1535,19 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       }
       function beginDelete() {
         if (!parentAvailable() || !selecting) return;
-        const ids = termsOfScope(store.getSnapshot().data, activeTab).filter((term) => selected.has(term.id)).map((term) => term.id);
-        if (ids.length) setPending({ kind: "delete", scope: activeTab, ids });
+        setPending({ kind: "delete", scope: activeTab, projectId: data.projectId, ids: selected });
       }
       function beginClear() {
-        if (!parentAvailable() || !scoped) return;
-        if (termsOfScope(store.getSnapshot().data, activeTab).length)
-          setPending({ kind: "clear", scope: activeTab });
+        if (!parentAvailable() || !scoped || !terms.length) return;
+        setPending({
+          kind: "clear",
+          scope: activeTab,
+          projectId: data.projectId,
+          revision: data[activeTab].revision
+        });
+      }
+      function remainingIds(current) {
+        return termsOfScope(current, pending.scope).filter((term) => pending.ids.has(term.id)).map((term) => term.id);
       }
       function dismiss() {
         if (!store.getSnapshot().busy) setPending(null);
@@ -1547,6 +1555,11 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
       async function confirmPending() {
         const snapshot = store.getSnapshot();
         if (!snapshot.data || snapshot.busy || snapshot.loading || pending === null) return;
+        if (pending.scope === "project" && pending.projectId !== snapshot.data.projectId || pending.kind === "clear" && pending.revision !== snapshot.data[pending.scope]?.revision) {
+          setPending(null);
+          store.setError({ code: "conflict" });
+          return;
+        }
         if (pending.kind === "clear") {
           if (await store.mutate("clear", { scope: pending.scope })) {
             setSelected(/* @__PURE__ */ new Set());
@@ -1554,15 +1567,14 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           }
           return;
         }
-        const chosen = new Set(pending.ids);
-        const ids = termsOfScope(snapshot.data, pending.scope).filter((term) => chosen.has(term.id)).map((term) => term.id);
+        const ids = remainingIds(snapshot.data);
         if (!ids.length) return;
         if (await store.mutate("deleteMany", { scope: pending.scope, ids })) {
           setSelected(/* @__PURE__ */ new Set());
           setPending(null);
         }
       }
-      const remaining = pending?.kind === "delete" ? termsOfScope(data, pending.scope).filter((term) => new Set(pending.ids).has(term.id)).map((term) => term.id).length : 0;
+      const remaining = pending?.kind === "delete" ? remainingIds(data).length : 0;
       function renderRow(term) {
         const termScope = term.scope ?? activeTab;
         const drag = dragProps(term, termScope, store, busy || selecting || nestedOpen || !scoped);
@@ -1758,13 +1770,13 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               { className: "st-selection-count", role: "status", "aria-live": "polite" },
               t("selected"),
               " ",
-              String([...selected].length)
+              String(selected.size)
             ),
             button(t(allVisibleSelected ? "deselectAll" : "selectAll"), toggleAll, {
               disabled: busy || !visible.length || nestedOpen
             }),
             iconButton("remove", t("deleteSelected"), beginDelete, {
-              disabled: busy || ![...selected].length || nestedOpen,
+              disabled: busy || !selected.size || nestedOpen,
               className: "st-btn st-danger"
             })
           ) : null
@@ -2899,16 +2911,21 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
           await refreshAll();
           return true;
         }
+        if (result?.code === "conflict") {
+          setPendingDelete(null);
+          await loadSelected({ silent: true });
+        }
         setError({ code: result?.code ?? "failed" });
         return false;
       }
       async function confirmDelete() {
         if (!pendingDelete) return;
-        if (pendingDelete === "clear") {
-          if (await persist("clear", {})) setPendingDelete(null);
+        if (pendingDelete.selected !== selected || pendingDelete.revision !== revision) {
+          setPendingDelete(null);
+          setError({ code: "conflict" });
           return;
         }
-        if (await persist("delete", { id: pendingDelete.term.id })) setPendingDelete(null);
+        if (await persist(pendingDelete.action, { id: pendingDelete.id })) setPendingDelete(null);
       }
       async function move(term, direction) {
         if (busy) return;
@@ -2985,7 +3002,7 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
               iconButton("add", t("add"), () => setEditor({}), {
                 disabled: busy || loading || !data
               }),
-              button(t("clear"), () => setPendingDelete("clear"), {
+              button(t("clear"), () => setPendingDelete({ action: "clear", selected, revision }), {
                 className: "st-btn st-danger",
                 disabled: busy || !terms.length
               })
@@ -3044,10 +3061,15 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
                     "↓"
                   ),
                   iconButton("edit", t("edit"), () => setEditor({ term }), { disabled: busy }),
-                  iconButton("remove", t("remove"), () => setPendingDelete({ term }), {
-                    disabled: busy,
-                    className: "st-btn st-danger"
-                  })
+                  iconButton(
+                    "remove",
+                    t("remove"),
+                    () => setPendingDelete({ action: "delete", selected, revision, id: term.id }),
+                    {
+                      disabled: busy,
+                      className: "st-btn st-danger"
+                    }
+                  )
                 )
               )
             )
@@ -3079,14 +3101,16 @@ ${term.note}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
         pendingDelete ? h(
           Modal,
           {
-            title: t(pendingDelete === "clear" ? "clearScopeTitle" : "deleteSelectedTitle"),
+            title: t(
+              pendingDelete.action === "clear" ? "clearScopeTitle" : "deleteSelectedTitle"
+            ),
             onClose: () => setPendingDelete(null),
             t
           },
           h(
             "p",
             null,
-            t(pendingDelete === "clear" ? "clearScopeDetail" : "deleteSelectedDetail")
+            t(pendingDelete.action === "clear" ? "clearScopeDetail" : "deleteSelectedDetail")
           ),
           h(
             "p",

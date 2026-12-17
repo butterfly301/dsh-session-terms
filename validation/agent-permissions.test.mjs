@@ -395,3 +395,32 @@ test('session cleanup retries a failed startup listing and stops after success',
   await host.mainRequest('get');
   assert.equal(calls, 2);
 });
+
+test('only the initiating session can answer a card and invalid selections leave it pending', async () => {
+  const host = await open({ agents: MAIN }, new Map([['session-A', identity]]));
+  await host.mainRequest('setPermission', { permission: 'ask' });
+  const writing = write(host, host.mainAgent, 'session_terms_create', {
+    scope: 'session',
+    items: [{ name: 'A' }, { name: 'B' }],
+  });
+  const { approvalId } = await pendingFor(host, host.mainAgent);
+  const payload = { approvalId, decision: 'approve' };
+  const other = JSON.parse((await host.request(host.subAgent, 'resolveApproval', payload)).text);
+  assert.equal(other.code, 'missing-approval');
+  for (const selectedIndexes of ['0', [0, 2], [-1]]) {
+    assert.equal(
+      (await host.mainRequest('resolveApproval', { ...payload, selectedIndexes })).code,
+      'invalid-request',
+    );
+  }
+  assert.deepEqual((await host.mainRequest('probe')).approvalIds, [approvalId]);
+  assert.equal(
+    (await host.mainRequest('resolveApproval', { ...payload, selectedIndexes: [0] })).ok,
+    true,
+  );
+  await writing;
+  assert.deepEqual(
+    (await host.mainRequest('get')).state.all.map((term) => term.name),
+    ['A'],
+  );
+});

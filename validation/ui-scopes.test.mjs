@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { act } from 'react';
-import { React, mount, click, html } from './dom.mjs';
+import { React, mount, click, button, html } from './dom.mjs';
 import { wireState } from '../src/snapshot.mjs';
 import { createScopedTermsRepository } from '../src/repository.mjs';
 import { createTermsStore } from '../src/client/state.mjs';
@@ -55,7 +55,12 @@ function setupHarness(initialProjectId = 'ws-1') {
   const request = async (_sessionId, action, payload = {}) => {
     calls.push({ action, payload });
     if (action === 'probe')
-      return { ok: true, revision: repository.revision(context), projectId: context.projectId };
+      return {
+        ok: true,
+        revision: repository.revision(context),
+        projectId: context.projectId,
+        approvalIds: [],
+      };
     if (action === 'listWorkspaces') {
       return {
         ok: true,
@@ -505,6 +510,29 @@ test('sidebar discards a late response after switching projects', async () => {
     const list = mounted.container.querySelector('.st-list').textContent;
     assert.match(list, /SecondOnly/);
     assert.doesNotMatch(list, /FirstOnly/);
+  } finally {
+    await mounted.unmount();
+    store.dispose();
+  }
+});
+
+test('sidebar clear stays bound to the revision shown before focus refresh', async (testContext) => {
+  testContext.mock.getter(document, 'visibilityState', () => 'visible');
+  const { t, repository, context, request, store, Sidebar } = setupHarness();
+  await repository.call(context, 'create', { scope: 'global', name: 'Original' });
+  const mounted = await mount(React.createElement(Sidebar, { sessionId: 's1', request, t }));
+  try {
+    await flush();
+    await click(button(mounted.container, t('clear')));
+    await repository.call(context, 'create', { scope: 'global', name: 'New' });
+    await act(async () => {
+      window.dispatchEvent(new window.Event('focus'));
+    });
+    await flush();
+    assert.equal(mounted.container.querySelectorAll('.st-row').length, 2);
+    await click(button(mounted.container, t('confirmDelete')));
+    assert.equal(repository.snapshot(context).global.terms.length, 2);
+    assert.equal(mounted.container.querySelector('dialog'), null);
   } finally {
     await mounted.unmount();
     store.dispose();

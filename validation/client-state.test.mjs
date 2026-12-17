@@ -51,7 +51,8 @@ function backend() {
     },
     async request(sessionId, action, payload) {
       try {
-        if (action === 'probe') return { ok: true, revision: state.revision, projectId: null };
+        if (action === 'probe')
+          return { ok: true, revision: state.revision, projectId: null, approvalIds: [] };
         if (action !== 'get') state = changeState(state, action, payload);
         return { ok: true, state: sessionWire(state) };
       } catch (error) {
@@ -668,4 +669,31 @@ test('poll probes the revision, backs off while unchanged and reloads on change'
     Date.now = originalNow;
     store.dispose();
   }
+});
+
+test('poll detects approval changes even at equal revision and card count', async () => {
+  let approvalIds = [];
+  let loads = 0;
+  const store = createTermsStore('test', async (_, action) => {
+    if (action === 'probe') return { ok: true, revision: 0, projectId: null, approvalIds };
+    loads++;
+    return {
+      ok: true,
+      state: {
+        ...sessionWire(emptyState()),
+        pendingApprovals: approvalIds.map((approvalId) => ({ approvalId })),
+      },
+    };
+  });
+  await store.load();
+  for (const ids of [['a'], ['b'], ['b'], []]) {
+    approvalIds = ids;
+    await store.poll(true);
+    assert.deepEqual(
+      store.getSnapshot().data.pendingApprovals.map((card) => card.approvalId),
+      ids,
+    );
+  }
+  assert.equal(loads, 4);
+  store.dispose();
 });

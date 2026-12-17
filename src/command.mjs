@@ -42,8 +42,8 @@ export function registerCommand(
     t: hostText,
   },
 ) {
-  function stateWithApprovals(context, state) {
-    return { ...wireState(state), pendingApprovals: approval.listFor(context.sessionKey) };
+  function stateWithApprovals(sessionId, state) {
+    return { ...wireState(state), pendingApprovals: approval.listFor(sessionId) };
   }
 
   ctx.commands.register({
@@ -60,10 +60,11 @@ export function registerCommand(
         } catch {
           throw new TermsError('invalid-request');
         }
-        if (input.sessionId !== undefined && input.sessionId !== agent.session.id)
+        const sessionId = agent.session.id;
+        if (input.sessionId !== undefined && input.sessionId !== sessionId)
           throw new TermsError('session-mismatch');
-        if (input.locale !== undefined) sessionLocales.set(agent.session.id, input.locale);
-        const context = await contextFor(agent.session.id);
+        if (input.locale !== undefined) sessionLocales.set(sessionId, input.locale);
+        const context = await contextFor(sessionId);
         const payload = input.payload ?? {};
         if (
           payload.expectedProjectId !== undefined &&
@@ -76,6 +77,7 @@ export function registerCommand(
             result = {
               ok: true,
               revision: repository.revision(context),
+              approvalIds: approval.listFor(sessionId).map((card) => card.approvalId),
               projectId: context.projectId,
             };
             break;
@@ -83,7 +85,7 @@ export function registerCommand(
             void maintainSessions();
             result = {
               ok: true,
-              state: stateWithApprovals(context, repository.snapshot(context)),
+              state: stateWithApprovals(sessionId, repository.snapshot(context)),
             };
             break;
           case 'listWorkspaces':
@@ -106,11 +108,11 @@ export function registerCommand(
             result = await repository.call(context, input.action, payload);
             break;
           case 'resolveApproval':
-            await approval.resolve(payload);
+            await approval.resolve(sessionId, payload);
             synchronizeAll();
             result = {
               ok: true,
-              state: stateWithApprovals(context, repository.snapshot(context)),
+              state: stateWithApprovals(sessionId, repository.snapshot(context)),
             };
             break;
           default:
@@ -121,7 +123,7 @@ export function registerCommand(
               input.action === 'move'
             )
               synchronizeAll();
-            result.state = stateWithApprovals(context, result.state);
+            result.state = stateWithApprovals(sessionId, result.state);
         }
         return { kind: 'success', text: JSON.stringify(result) };
       } catch (error) {

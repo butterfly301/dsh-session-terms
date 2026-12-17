@@ -174,7 +174,7 @@ export function createAgentTools({
     }
     let complete;
     if (permission === 'ask') {
-      const decision = await approval.request({ ...card, sessionKey: context.sessionKey }, signal);
+      const decision = await approval.request(sessionId, card, signal);
       if (decision.decision === 'reject')
         return decision.reason ? tx('rejected') + ': ' + decision.reason : tx('rejected');
       complete = decision.complete;

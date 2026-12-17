@@ -70,7 +70,10 @@ function makeStore(sessionId, request, options, lifecycle) {
   };
   function accepts(result, previous) {
     return (
-      result?.ok === true && validData(result.state) && acceptableRevision(previous, result.state)
+      result?.ok === true &&
+      validData(result.state) &&
+      Array.isArray(result.state.pendingApprovals) &&
+      acceptableRevision(previous, result.state)
     );
   }
   const call = async (action, payload) => {
@@ -138,7 +141,7 @@ function makeStore(sessionId, request, options, lifecycle) {
     },
     load: () => load(),
     /**
-     * Ask the host for the library revision only. A changed revision pulls the
+     * Probe the library and approval queue. Any change pulls the
      * full snapshot; an unchanged one costs one small reply.
      * @param {boolean} [force] - probe now even when the backoff window is open.
      */
@@ -150,13 +153,21 @@ function makeStore(sessionId, request, options, lifecycle) {
           if (!force && Date.now() < nextProbeAt) return false;
           const result = await call('probe', {});
           if (!alive || writing || !snapshot.data) return false;
-          if (result?.ok !== true || !Number.isSafeInteger(result.revision)) {
+          if (
+            result?.ok !== true ||
+            !Number.isSafeInteger(result.revision) ||
+            !Array.isArray(result.approvalIds)
+          ) {
             nextProbeAt = Date.now() + PROBE_BASE;
             return false;
           }
           if (
             result.projectId !== snapshot.data.projectId ||
-            result.revision !== snapshot.data.revision
+            result.revision !== snapshot.data.revision ||
+            result.approvalIds.length !== snapshot.data.pendingApprovals.length ||
+            result.approvalIds.some(
+              (id, index) => id !== snapshot.data.pendingApprovals[index].approvalId,
+            )
           ) {
             resetProbe();
             return await load(false, true, true);

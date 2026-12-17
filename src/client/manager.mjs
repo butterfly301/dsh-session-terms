@@ -96,16 +96,23 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
 
     function beginDelete() {
       if (!parentAvailable() || !selecting) return;
-      const ids = termsOfScope(store.getSnapshot().data, activeTab)
-        .filter((term) => selected.has(term.id))
-        .map((term) => term.id);
-      if (ids.length) setPending({ kind: 'delete', scope: activeTab, ids });
+      setPending({ kind: 'delete', scope: activeTab, projectId: data.projectId, ids: selected });
     }
 
     function beginClear() {
-      if (!parentAvailable() || !scoped) return;
-      if (termsOfScope(store.getSnapshot().data, activeTab).length)
-        setPending({ kind: 'clear', scope: activeTab });
+      if (!parentAvailable() || !scoped || !terms.length) return;
+      setPending({
+        kind: 'clear',
+        scope: activeTab,
+        projectId: data.projectId,
+        revision: data[activeTab].revision,
+      });
+    }
+
+    function remainingIds(current) {
+      return termsOfScope(current, pending.scope)
+        .filter((term) => pending.ids.has(term.id))
+        .map((term) => term.id);
     }
 
     function dismiss() {
@@ -115,6 +122,14 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
     async function confirmPending() {
       const snapshot = store.getSnapshot();
       if (!snapshot.data || snapshot.busy || snapshot.loading || pending === null) return;
+      if (
+        (pending.scope === 'project' && pending.projectId !== snapshot.data.projectId) ||
+        (pending.kind === 'clear' && pending.revision !== snapshot.data[pending.scope]?.revision)
+      ) {
+        setPending(null);
+        store.setError({ code: 'conflict' });
+        return;
+      }
       if (pending.kind === 'clear') {
         if (await store.mutate('clear', { scope: pending.scope })) {
           setSelected(new Set());
@@ -122,10 +137,7 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
         }
         return;
       }
-      const chosen = new Set(pending.ids);
-      const ids = termsOfScope(snapshot.data, pending.scope)
-        .filter((term) => chosen.has(term.id))
-        .map((term) => term.id);
+      const ids = remainingIds(snapshot.data);
       if (!ids.length) return;
       if (await store.mutate('deleteMany', { scope: pending.scope, ids })) {
         setSelected(new Set());
@@ -133,12 +145,7 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
       }
     }
 
-    const remaining =
-      pending?.kind === 'delete'
-        ? termsOfScope(data, pending.scope)
-            .filter((term) => new Set(pending.ids).has(term.id))
-            .map((term) => term.id).length
-        : 0;
+    const remaining = pending?.kind === 'delete' ? remainingIds(data).length : 0;
 
     function renderRow(term) {
       const termScope = term.scope ?? activeTab;
@@ -366,13 +373,13 @@ export function createManager({ React, useTerms, ui, TermEditor }) {
                 { className: 'st-selection-count', role: 'status', 'aria-live': 'polite' },
                 t('selected'),
                 ' ',
-                String([...selected].length),
+                String(selected.size),
               ),
               button(t(allVisibleSelected ? 'deselectAll' : 'selectAll'), toggleAll, {
                 disabled: busy || !visible.length || nestedOpen,
               }),
               iconButton('remove', t('deleteSelected'), beginDelete, {
-                disabled: busy || ![...selected].length || nestedOpen,
+                disabled: busy || !selected.size || nestedOpen,
                 className: 'st-btn st-danger',
               }),
             )

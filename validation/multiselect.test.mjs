@@ -40,6 +40,9 @@ async function fixture() {
     fail(value) {
       fail = value;
     },
+    createElsewhere(name) {
+      backend = changeState(backend, 'create', { name });
+    },
     removeElsewhere(name) {
       const term = backend.terms.find((item) => item.name === name);
       backend = changeState(backend, 'delete', { id: term.id });
@@ -188,6 +191,23 @@ test('when all confirmed terms disappear, confirm is disabled and the dialog can
     assert.equal(button(confirmation(f.container), 'confirmDelete').disabled, true);
     await click(button(confirmation(f.container), 'cancel'));
     assert.equal(confirmation(f.container), undefined);
+  } finally {
+    await f.close();
+  }
+});
+
+test('clear confirmation cannot include terms added during a refresh', async () => {
+  const f = await fixture();
+  try {
+    await click(button(f.container, 'clear'));
+    f.createElsewhere('New');
+    await React.act(async () => {
+      await f.store.load();
+    });
+    await click(button(f.container, 'confirmDelete'));
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.backend().terms.length, 4);
+    assert.equal(f.store.getSnapshot().error.code, 'conflict');
   } finally {
     await f.close();
   }

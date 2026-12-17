@@ -241,17 +241,22 @@ export function createSidebar({ React, ui }) {
         await refreshAll();
         return true;
       }
+      if (result?.code === 'conflict') {
+        setPendingDelete(null);
+        await loadSelected({ silent: true });
+      }
       setError({ code: result?.code ?? 'failed' });
       return false;
     }
 
     async function confirmDelete() {
       if (!pendingDelete) return;
-      if (pendingDelete === 'clear') {
-        if (await persist('clear', {})) setPendingDelete(null);
+      if (pendingDelete.selected !== selected || pendingDelete.revision !== revision) {
+        setPendingDelete(null);
+        setError({ code: 'conflict' });
         return;
       }
-      if (await persist('delete', { id: pendingDelete.term.id })) setPendingDelete(null);
+      if (await persist(pendingDelete.action, { id: pendingDelete.id })) setPendingDelete(null);
     }
 
     async function move(term, direction) {
@@ -335,7 +340,7 @@ export function createSidebar({ React, ui }) {
             iconButton('add', t('add'), () => setEditor({}), {
               disabled: busy || loading || !data,
             }),
-            button(t('clear'), () => setPendingDelete('clear'), {
+            button(t('clear'), () => setPendingDelete({ action: 'clear', selected, revision }), {
               className: 'st-btn st-danger',
               disabled: busy || !terms.length,
             }),
@@ -395,10 +400,15 @@ export function createSidebar({ React, ui }) {
                   '↓',
                 ),
                 iconButton('edit', t('edit'), () => setEditor({ term }), { disabled: busy }),
-                iconButton('remove', t('remove'), () => setPendingDelete({ term }), {
-                  disabled: busy,
-                  className: 'st-btn st-danger',
-                }),
+                iconButton(
+                  'remove',
+                  t('remove'),
+                  () => setPendingDelete({ action: 'delete', selected, revision, id: term.id }),
+                  {
+                    disabled: busy,
+                    className: 'st-btn st-danger',
+                  },
+                ),
               ),
             ),
           ),
@@ -439,14 +449,16 @@ export function createSidebar({ React, ui }) {
         ? h(
             Modal,
             {
-              title: t(pendingDelete === 'clear' ? 'clearScopeTitle' : 'deleteSelectedTitle'),
+              title: t(
+                pendingDelete.action === 'clear' ? 'clearScopeTitle' : 'deleteSelectedTitle',
+              ),
               onClose: () => setPendingDelete(null),
               t,
             },
             h(
               'p',
               null,
-              t(pendingDelete === 'clear' ? 'clearScopeDetail' : 'deleteSelectedDetail'),
+              t(pendingDelete.action === 'clear' ? 'clearScopeDetail' : 'deleteSelectedDetail'),
             ),
             h(
               'p',
