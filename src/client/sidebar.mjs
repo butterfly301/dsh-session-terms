@@ -419,11 +419,6 @@ export function createSidebar({ React, ui }) {
         !loading && terms.length && !visible.length
           ? h('p', { className: 'st-manager-empty' }, t('noResults'))
           : null,
-        h(
-          'p',
-          { className: 'st-muted st-sidebar-hint' },
-          selected === 'global' ? '' : t('sidebarSelectHint'),
-        ),
       ),
       editor
         ? h(Editor, {

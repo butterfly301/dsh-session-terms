@@ -304,12 +304,17 @@
 }
 
 .st-list {
+  flex: 1 1 auto;
+  min-height: 0;
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 45vh;
   overflow: auto;
   overscroll-behavior: contain;
+}
+
+.st-list:empty {
+  display: none;
 }
 
 .st-group-heading {
@@ -527,18 +532,6 @@
 
 .st-dialog-wide .st-tools {
   flex-shrink: 0;
-}
-
-.st-dialog-wide .st-list {
-  flex: 1;
-  min-height: 0;
-  max-height: none;
-  overflow: auto;
-  margin: 0;
-}
-
-.st-dialog-wide .st-list:empty {
-  display: none;
 }
 
 .st-manager-empty {
@@ -1267,10 +1260,6 @@
 .st-sidebar-head-title h2 {
   margin: 0;
   font-size: 16px;
-}
-
-.st-sidebar-hint {
-  margin-top: auto;
 }
 
 .st-select {

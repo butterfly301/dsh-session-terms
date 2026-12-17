@@ -286,6 +286,28 @@ test('Editor 跨层迁移同名冲突保留草稿并提示错误；收录底层�
   store.dispose();
 });
 
+test('sidebar lists fill remaining height and leave empty states centered', async (testContext) => {
+  const { t, repository, context, request, store, Sidebar } = setupHarness();
+  const style = document.createElement('style');
+  style.textContent = readFileSync(new URL('../src/client/styles.css', import.meta.url), 'utf8');
+  document.head.append(style);
+  testContext.after(() => style.remove());
+  testContext.after(() => store.dispose());
+  await repository.call(context, 'create', { scope: 'global', name: 'rcd' });
+  const mounted = await mount(React.createElement(Sidebar, { sessionId: 's1', request, t }));
+  testContext.after(() => mounted.unmount());
+  await flush();
+  const list = mounted.container.querySelector('.st-sidebar-main .st-list');
+  assert.match(list.textContent, /rcd/);
+  const layout = window.getComputedStyle(list);
+  assert.equal(layout.flexGrow, '1');
+  assert.ok(!layout.maxHeight || layout.maxHeight === 'none');
+  assert.equal(layout.overflow, 'auto');
+  await click(mounted.container.querySelectorAll('.st-sidebar-item')[1]);
+  await flush();
+  assert.equal(window.getComputedStyle(list).display, 'none');
+});
+
 test('Sidebar 删除、全局排序、保存后刷新、跨工作区迁移与影响提示', async () => {
   const { t, repository, context, request, store, Sidebar } = setupHarness();
   await repository.call(context, 'create', { scope: 'global', name: 'G1', note: 'n1' });
